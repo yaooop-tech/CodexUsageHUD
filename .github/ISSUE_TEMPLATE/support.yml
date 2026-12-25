@@ -5,12 +5,11 @@ body:
   - type: dropdown
     id: provider
     attributes:
-      label: Provider or area
+      label: Area
       options:
         - Codex
-        - Claude Code or Claude Desktop
-        - Kimi Desktop or Kimi Code
-        - Automatic source selection
+        - Floating window and task status
+        - Reset credits and usage history
         - Installation or Gatekeeper
         - Other
     validations:
@@ -19,7 +18,7 @@ body:
     id: app-version
     attributes:
       label: App version
-      placeholder: e.g. 1.8.3
+      placeholder: e.g. 2.0.2
     validations:
       required: true
   - type: input

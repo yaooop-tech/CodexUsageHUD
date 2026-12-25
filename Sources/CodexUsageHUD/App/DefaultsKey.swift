@@ -1,0 +1,15 @@
+enum DefaultsKey {
+    static let lastSingleWindow = "hud.lastSingleWindow"
+    static let collapsed = "hud.collapsed"
+    static let windowX = "hud.window.x"
+    static let windowY = "hud.window.y"
+    static let refreshSeconds = "refresh.seconds"
+    static let expandedRefreshSeconds = "refresh.expanded.seconds"
+    static let collapsedRefreshSeconds = "refresh.collapsed.seconds"
+    static let launchAtLogin = "launch.at.login"
+    static let theme = "appearance.theme"
+    static let language = "appearance.language"
+    static let snapEdge = "hud.snap.edge"
+    static let railMidX = "hud.rail.midX"
+    static let railMidY = "hud.rail.midY"
+}

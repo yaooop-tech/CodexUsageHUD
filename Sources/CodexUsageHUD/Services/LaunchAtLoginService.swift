@@ -15,9 +15,6 @@ enum LaunchAtLoginService {
             DefaultsKey.language: AppLanguage.english.rawValue,
             DefaultsKey.snapEdge: HUDSnapEdge.right.rawValue,
             DefaultsKey.railMidY: 0.0,
-            DefaultsKey.displaySource: DisplaySourceMode.automatic.rawValue,
-            DefaultsKey.selectedProvider: UsageProvider.codex.rawValue,
-            DefaultsKey.claudeMonitoringEnabled: false
         ])
     }
 
@@ -40,7 +37,7 @@ enum LaunchAtLoginService {
             }
             logger.info("Launch at login is \(enabled ? "enabled" : "disabled", privacy: .public)")
         } catch {
-            logger.error("Unable to update launch at login: \(error.localizedDescription, privacy: .public)")
+            logger.error("Unable to update launch at login: \(error.localizedDescription, privacy: .private)")
         }
     }
 

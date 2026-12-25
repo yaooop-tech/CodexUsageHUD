@@ -3,11 +3,31 @@ import Testing
 @testable import CodexUsageHUD
 
 struct OAuthUsageParsingTests {
-    @Test func mapsFrontmostApplicationsToAllProviders() {
+    @Test func usageSessionDoesNotShareHTTPStateBetweenAccounts() {
+        let configuration = CodexOAuthUsageService.usageConfiguration()
+        #expect(configuration.urlCache == nil)
+        #expect(configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(configuration.httpCookieStorage == nil)
+        #expect(!configuration.httpShouldSetCookies)
+        #expect(configuration.urlCredentialStorage == nil)
+    }
+
+    @Test func mapsFrontmostApplicationsToCodex() {
         #expect(FrontmostApplicationProvider.provider(for: "com.openai.codex") == .codex)
-        #expect(FrontmostApplicationProvider.provider(for: "com.anthropic.claudefordesktop") == .claude)
-        #expect(FrontmostApplicationProvider.provider(for: "com.moonshot.kimichat") == .kimi)
         #expect(FrontmostApplicationProvider.provider(for: "com.apple.Safari") == nil)
+    }
+
+    @Test func outOfRangeNumbersNeverBecomeBalancesOrCrashTheFallback() throws {
+        for invalid in ["nan", "inf", "1e300"] {
+            #expect(OAuthJSON.epoch(invalid) == nil)
+            let root: [String: Any] = ["primary": ["used_percent": 34, "reset_after_seconds": invalid,
+                                                 "window_duration_mins": invalid] as [String: Any]]
+            let result = try #require(CodexOAuthUsageService.rateLimit(from: root))
+            #expect(result.primary?.resetsAt == nil && result.primary?.windowDurationMins == nil)
+        }
+        for invalid in [true, "inf", "nan"] as [Any] {
+            #expect(OAuthJSON.double(["value": invalid], keys: ["value"]) == nil)
+        }
     }
 
     @Test func parsesCodexUsageWindows() throws {
@@ -29,13 +49,118 @@ struct OAuthUsageParsingTests {
         #expect(result.planType == "plus")
     }
 
-    @Test func parsesClaudeFractionalUtilizationAndISOReset() throws {
-        let data = Data(#"{"utilization": 12.5, "resets_at": "2026-07-11T16:16:00Z"}"#.utf8)
-        let object = try OAuthJSON.dictionary(data)
-        let window = try #require(ClaudeOAuthUsageParser.window(object))
+    @Test func supportsCurrentAppServerRateLimitContract() throws {
+        let data = Data(#"""
+        {
+          "rateLimits": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 25, "windowDurationMins": 15, "resetsAt": 1783731600},
+            "secondary": null,
+            "spendControlReached": true
+          },
+          "rateLimitsByLimitId": {
+            "codex": {
+              "limitId": "codex",
+              "primary": {"usedPercent": 25, "windowDurationMins": 15, "resetsAt": 1783731600},
+              "secondary": null,
+              "spendControlReached": true
+            }
+          },
+          "rateLimitResetCredits": null
+        }
+        """#.utf8)
+        let response = try JSONDecoder().decode(AccountRateLimitsResponse.self, from: data)
+        let limit = try #require(response.rateLimitsByLimitId?["codex"])
+        let snapshot = UsageSnapshot(
+            provider: .codex,
+            account: nil,
+            requiresOpenaiAuth: false,
+            rateLimit: limit,
+            resetCredits: nil,
+            tokenUsage: nil,
+            source: .appServer,
+            sourceUpdatedAt: Date(),
+            sourceError: nil,
+            fetchedAt: Date()
+        )
 
-        #expect(window.usedPercent == 13)
-        #expect(window.resetsAt != nil)
+        #expect(limit.spendControlReached == true)
+        #expect(snapshot.isLimitReached)
+        #expect(snapshot.statusText == "Limit reached")
+    }
+
+    @Test func usesCurrentAppServerStartupContract() throws {
+        #expect(CodexAppServerClient.appServerArguments == [
+            "-s", "read-only", "-a", "never", "app-server", "--listen", "stdio://"
+        ])
+
+        let message = try CodexAppServerClient.encodedMessage(method: "initialized")
+        let object = try #require(JSONSerialization.jsonObject(with: message) as? [String: Any])
+        #expect(object["method"] as? String == "initialized")
+        #expect(object["id"] == nil)
+        #expect(object["jsonrpc"] == nil)
+    }
+
+    @Test func searchesCodexCLIInsideTheCurrentAppBundleLayout() {
+        let app = URL(fileURLWithPath: "/Applications/ChatGPT.app", isDirectory: true)
+        let paths = CodexExecutableLocator.bundledPaths(for: app).map(\.path)
+
+        #expect(paths.contains("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"))
+        #expect(paths.contains("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"))
+        #expect(paths.contains("/Applications/ChatGPT.app/Contents/Resources/codex"))
+    }
+
+    @Test func selectsAnExecutableCodexCandidate() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codex-locator-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let unavailable = directory.appendingPathComponent("missing-codex")
+        let executable = directory.appendingPathComponent("codex")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        #expect(CodexExecutableLocator.firstExecutable(in: [unavailable, executable, executable]) == executable)
+        #expect(CodexExecutableLocator.firstExecutable(in: [executable],
+            validate: CodexExecutableLocator.isOpenAIBinary) == nil)
+    }
+
+    @Test func decodesCurrentFiveHourAndWeeklyAppServerWindows() throws {
+        let data = Data(#"""
+        {
+          "rateLimits": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 73, "windowDurationMins": 300, "resetsAt": 1791835200},
+            "secondary": {"usedPercent": 25, "windowDurationMins": 10080, "resetsAt": 1792105200}
+          },
+          "rateLimitsByLimitId": {
+            "codex": {
+              "limitId": "codex",
+              "primary": {"usedPercent": 73, "windowDurationMins": 300, "resetsAt": 1791835200},
+              "secondary": {"usedPercent": 25, "windowDurationMins": 10080, "resetsAt": 1792105200}
+            }
+          },
+          "rateLimitResetCredits": {"availableCount": 2}
+        }
+        """#.utf8)
+        let response = try JSONDecoder().decode(AccountRateLimitsResponse.self, from: data)
+        let limit = try #require(response.rateLimitsByLimitId?["codex"])
+        let snapshot = UsageSnapshot(
+            provider: .codex,
+            account: nil,
+            requiresOpenaiAuth: false,
+            rateLimit: limit,
+            resetCredits: response.rateLimitResetCredits?.availableCount,
+            tokenUsage: nil,
+            source: .appServer,
+            sourceUpdatedAt: Date(),
+            sourceError: nil,
+            fetchedAt: Date())
+
+        #expect(snapshot.displayWindows.map(\.kind) == [.fiveHour, .weekly])
+        #expect(snapshot.primaryWindow?.remainingPercent == 27)
+        #expect(snapshot.secondaryWindow?.remainingPercent == 75)
     }
 
     @Test func preservedSnapshotRetainsLastSuccessfulTimestamp() {
@@ -47,7 +172,6 @@ struct OAuthUsageParsingTests {
             rateLimit: nil,
             resetCredits: nil,
             tokenUsage: nil,
-            claudeSessionUsage: nil,
             source: .appServer,
             sourceUpdatedAt: successfulAt,
             sourceError: nil,
@@ -93,16 +217,6 @@ struct OAuthUsageParsingTests {
         #expect(merged.tokenUsage?.summary.lifetimeTokens == 1_036_546_867)
         #expect(merged.tokenUsage?.dailyUsageBuckets?.count == 1)
         #expect(merged.sourceError == "Rate limits: temporary failure")
-    }
-
-    @Test func defaultClaudeSnapshotWaitsForStatusLineWithoutOAuth() {
-        let snapshot = ClaudeUsageService().waitingSnapshot(account: nil, session: nil)
-
-        #expect(snapshot.provider == .claude)
-        #expect(snapshot.source == .statusLine)
-        #expect(snapshot.sourceUpdatedAt == nil)
-        #expect(snapshot.primaryWindow == nil)
-        #expect(snapshot.secondaryWindow == nil)
     }
 
     @Test func switchesToWeeklyOnlyWhenFiveHourWindowIsMissing() {
@@ -163,30 +277,6 @@ struct OAuthUsageParsingTests {
         #expect(snapshot.primaryWindow?.remainingPercent == 80)
     }
 
-    @Test func weeklyOnlyFallbackDoesNotChangeClaudeDisplayMode() {
-        let codexSnapshot = makeSnapshot(primary: nil, secondary: RateLimitWindow(
-            usedPercent: 40,
-            windowDurationMins: 10_080,
-            resetsAt: nil
-        ))
-        let claudeSnapshot = UsageSnapshot(
-            provider: .claude,
-            account: codexSnapshot.account,
-            requiresOpenaiAuth: codexSnapshot.requiresOpenaiAuth,
-            rateLimit: codexSnapshot.rateLimit,
-            resetCredits: codexSnapshot.resetCredits,
-            tokenUsage: codexSnapshot.tokenUsage,
-            claudeSessionUsage: codexSnapshot.claudeSessionUsage,
-            source: codexSnapshot.source,
-            sourceUpdatedAt: codexSnapshot.sourceUpdatedAt,
-            sourceError: codexSnapshot.sourceError,
-            fetchedAt: codexSnapshot.fetchedAt
-        )
-
-        #expect(claudeSnapshot.primaryWindow == nil)
-        #expect(claudeSnapshot.secondaryWindow?.remainingPercent == 60)
-    }
-
     private func makeSnapshot(
         primary: RateLimitWindow?,
         secondary: RateLimitWindow?,
@@ -203,12 +293,12 @@ struct OAuthUsageParsingTests {
                 secondary: secondary,
                 credits: nil,
                 individualLimit: nil,
+                spendControlReached: nil,
                 planType: "plus",
                 rateLimitReachedType: nil
             ),
             resetCredits: nil,
             tokenUsage: nil,
-            claudeSessionUsage: nil,
             source: source,
             sourceUpdatedAt: Date(),
             sourceError: nil,

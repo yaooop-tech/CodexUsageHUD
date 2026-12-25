@@ -1,14 +1,30 @@
 import Foundation
 
 struct CodexOAuthUsageService {
+    // Requests use the current workspace's bearer token. Never reuse another
+    // account's cached response or write HTTP state to the shared stores.
+    static func usageConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        return config
+    }
+
+    private static let usageSession = URLSession(configuration: usageConfiguration())
+
     private struct Credentials: Sendable {
         let accessToken: String
         let accountID: String?
     }
 
-    func fetchSnapshot(previous: UsageSnapshot?) async throws -> UsageSnapshot {
+    func fetchSnapshot(previous: UsageSnapshot?, expectedWorkspace: String? = nil) async throws -> UsageSnapshot {
         let credentials = try readCredentials()
-        let now = Date()
+        if let expectedWorkspace, credentials.accountID != expectedWorkspace {
+            throw OAuthUsageError.invalidCredentials("The selected Codex workspace has changed.")
+        }
         var request = URLRequest(url: URL(string: "https://chatgpt.com/backend-api/wham/usage")!)
         request.timeoutInterval = 8
         request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
@@ -24,14 +40,14 @@ struct CodexOAuthUsageService {
         }
         let resetCredits = await fetchResetCredits(credentials: credentials)
 
+        let now = Date()
         return UsageSnapshot(
             provider: .codex,
             account: previous?.account,
             requiresOpenaiAuth: false,
             rateLimit: rateLimit,
-            resetCredits: resetCredits ?? previous?.resetCredits,
-            tokenUsage: previous?.tokenUsage,
-            claudeSessionUsage: nil,
+            resetCredits: resetCredits,
+            tokenUsage: nil,
             source: .oauth,
             sourceUpdatedAt: now,
             sourceError: nil,
@@ -69,11 +85,13 @@ struct CodexOAuthUsageService {
         let container = (root["rate_limit_reset_credits"] as? [String: Any])
             ?? (root["rateLimitResetCredits"] as? [String: Any])
             ?? root
-        return OAuthJSON.double(container, keys: ["available_count", "availableCount", "count"]).map(Int64.init)
+        guard let number = OAuthJSON.double(container, keys: ["available_count", "availableCount", "count"]),
+              number >= 0 else { return nil }
+        return Int64(exactly: number)
     }
 
     private func load(_ request: URLRequest, service: String) async throws -> Data {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.usageSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw OAuthUsageError.invalidResponse("\(service) OAuth returned no HTTP response.")
         }
@@ -108,6 +126,7 @@ struct CodexOAuthUsageService {
             secondary: secondary,
             credits: credits,
             individualLimit: nil,
+            spendControlReached: nil,
             planType: OAuthJSON.string(root, keys: ["plan_type", "planType"]),
             rateLimitReachedType: OAuthJSON.string(container, keys: ["rate_limit_reached_type", "rateLimitReachedType"])
         )
@@ -122,10 +141,12 @@ struct CodexOAuthUsageService {
         let durationMinutes = OAuthJSON.double(source, keys: ["window_duration_mins", "windowDurationMins"])
             ?? durationSeconds.map { $0 / 60 }
         let resetsAt = OAuthJSON.epoch(OAuthJSON.value(source, keys: ["reset_at", "resets_at", "resetsAt"]))
-            ?? OAuthJSON.double(source, keys: ["reset_after_seconds", "resetAfterSeconds"]).map { Int64(Date().addingTimeInterval($0).timeIntervalSince1970) }
+            ?? OAuthJSON.double(source, keys: ["reset_after_seconds", "resetAfterSeconds"]).flatMap {
+                Int64(exactly: Date().addingTimeInterval($0).timeIntervalSince1970.rounded(.down))
+            }
         return RateLimitWindow(
             usedPercent: max(0, min(100, used.rounded())),
-            windowDurationMins: durationMinutes.map(Int64.init),
+            windowDurationMins: durationMinutes.flatMap { Int64(exactly: $0.rounded(.towardZero)) },
             resetsAt: resetsAt
         )
     }

@@ -4,6 +4,52 @@ import Testing
 @testable import CodexUsageHUD
 
 struct AgentActivityTests {
+    @Test func activityReloadGateDoesNotResetPendingScanDuringContinuousFileEvents() {
+        var gate = ActivityReloadGate()
+
+        let firstSchedule = gate.schedule()
+        #expect(firstSchedule)
+        for _ in 0 ..< 100 {
+            let repeatedSchedule = gate.schedule()
+            #expect(!repeatedSchedule)
+        }
+        gate.didFire()
+        #expect(gate.isReloading)
+        let shouldNotFollowUp = gate.didFinishReload()
+        #expect(!shouldNotFollowUp)
+        #expect(!gate.isReloading)
+    }
+
+    @Test func activityReloadGateCoalescesEventsDuringScanIntoOneFollowUp() {
+        var gate = ActivityReloadGate()
+
+        let firstSchedule = gate.schedule()
+        #expect(firstSchedule)
+        gate.didFire()
+        for _ in 0 ..< 100 {
+            let shouldNotSchedule = gate.schedule()
+            #expect(!shouldNotSchedule)
+        }
+        let shouldFollowUp = gate.didFinishReload()
+        #expect(shouldFollowUp)
+        let shouldNotFollowUpTwice = gate.didFinishReload()
+        #expect(!shouldNotFollowUpTwice)
+
+        let followUpSchedule = gate.schedule()
+        #expect(followUpSchedule)
+        for _ in 0 ..< 100 {
+            let shouldNotReschedule = gate.schedule()
+            #expect(!shouldNotReschedule)
+        }
+        gate.didFire()
+        let shouldNotScheduleAnother = gate.didFinishReload()
+        #expect(!shouldNotScheduleAnother)
+
+        gate.reset()
+        let scheduleAfterReset = gate.schedule()
+        #expect(scheduleAfterReset)
+    }
+
     @Test func codexClassifiesThinkingAttentionCompletionAbortAndError() throws {
         let thinking = try #require(CodexActivityReader.classify(data: lines([
             event("2026-07-18T13:00:00.000Z", type: "task_started"),
@@ -36,82 +82,65 @@ struct AgentActivityTests {
         #expect(failed.state == .error)
     }
 
-    @Test func claudeClassifiesToolWorkQuestionCompletionAndAPIError() throws {
-        let working = try #require(ClaudeActivityReader.classifyTranscript(data: lines([
-            claude("2026-07-18T13:00:00.000Z", type: "user"),
-            claudeAssistant("2026-07-18T13:00:01.000Z", tool: "Bash"),
-        ])))
-        #expect(working.state == .thinking)
 
-        let question = try #require(ClaudeActivityReader.classifyTranscript(data: lines([
-            claude("2026-07-18T13:00:00.000Z", type: "user"),
-            claudeAssistant("2026-07-18T13:00:01.000Z", tool: "AskUserQuestion"),
-        ])))
-        #expect(question.state == .attention)
-
-        let completed = try #require(ClaudeActivityReader.classifyTranscript(data: lines([
-            claude("2026-07-18T13:00:00.000Z", type: "user"),
-            claudeAssistant("2026-07-18T13:00:02.000Z", stopReason: "end_turn"),
-        ])))
-        #expect(completed.state == .completed)
-
-        let error = try #require(ClaudeActivityReader.classifyTranscript(data: lines([
-            #"{"timestamp":"2026-07-18T13:00:03.000Z","type":"assistant","error":"authentication_failed","isApiErrorMessage":true}"#,
-        ])))
-        #expect(error.state == .error)
-    }
-
-    @Test func kimiUsesRunningBlockedCompletedAndFreshErrors() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let status = directory.appendingPathComponent("conversation-statuses.json")
-        let errors = directory.appendingPathComponent("conversation-errors.json")
-        let startedAt = Date().addingTimeInterval(-100)
-
-        try write(#"{"one":"running"}"#, to: status, date: startedAt.addingTimeInterval(1))
-        try write("{}", to: errors, date: startedAt)
-        #expect(KimiActivityReader.read(statusURL: status, errorURL: errors, startedAt: startedAt, now: startedAt.addingTimeInterval(2)).first?.state == .thinking)
-
-        try write(#"{"one":"blocked"}"#, to: status, date: startedAt.addingTimeInterval(3))
-        #expect(KimiActivityReader.read(statusURL: status, errorURL: errors, startedAt: startedAt, now: startedAt.addingTimeInterval(4)).first?.state == .attention)
-
-        try write(#"{"one":"completed"}"#, to: status, date: startedAt.addingTimeInterval(5))
-        #expect(KimiActivityReader.read(statusURL: status, errorURL: errors, startedAt: startedAt, now: startedAt.addingTimeInterval(6)).first?.state == .completed)
-
-        try write("{}", to: status, date: startedAt.addingTimeInterval(7))
-        try write(#"{"one":["failed"]}"#, to: errors, date: startedAt.addingTimeInterval(8))
-        #expect(KimiActivityReader.read(statusURL: status, errorURL: errors, startedAt: startedAt, now: startedAt.addingTimeInterval(9)).first?.state == .error)
-    }
-
-    @Test func completionBadgeRequiresMultiTaskContext() {
+    @Test func codexCompletionWaitsForEachTaskWindowToFinish() {
         let startedAt = Date(timeIntervalSince1970: 1_000)
         var reducer = AgentActivityReducer(startedAt: startedAt)
+        let windowID = "window-1"
 
-        let singleCompletion = reducer.apply([
-            .codex: [task(.codex, "done", .completed, startedAt.addingTimeInterval(1))],
+        let subagentOnly = reducer.apply([
+            .codex: [task(
+                .codex,
+                "child",
+                .completed,
+                startedAt.addingTimeInterval(1),
+                groupID: windowID,
+                isSubagent: true)],
         ])
-        #expect(singleCompletion.primaryState == .unread)
-        #expect(singleCompletion.unreadCompletionCount == 1)
-        #expect(!singleCompletion.shouldShowCompletionBadge)
+        #expect(subagentOnly.primaryState == .idle)
+        #expect(subagentOnly.unreadCompletionCount == 0)
 
-        let completionWithRunningTask = reducer.apply([
+        let rootStillRunning = reducer.apply([
             .codex: [
-                task(.codex, "done", .completed, startedAt.addingTimeInterval(1)),
-                task(.codex, "running", .thinking, startedAt.addingTimeInterval(2)),
+                task(.codex, "root", .thinking, startedAt.addingTimeInterval(2), groupID: windowID),
+                task(.codex, "child", .completed, startedAt.addingTimeInterval(1), groupID: windowID, isSubagent: true),
             ],
         ])
-        #expect(completionWithRunningTask.primaryState == .thinking)
-        #expect(completionWithRunningTask.shouldShowCompletionBadge)
+        #expect(rootStillRunning.primaryState == .thinking)
+        #expect(rootStillRunning.unreadCompletionCount == 0)
 
-        let twoCompletions = reducer.apply([
+        let completedWindow = reducer.apply([
             .codex: [
-                task(.codex, "done", .completed, startedAt.addingTimeInterval(1)),
-                task(.codex, "running", .completed, startedAt.addingTimeInterval(3)),
+                task(.codex, "root", .completed, startedAt.addingTimeInterval(3), groupID: windowID),
+                task(.codex, "child", .completed, startedAt.addingTimeInterval(1), groupID: windowID, isSubagent: true),
             ],
         ])
-        #expect(twoCompletions.unreadCompletionCount == 2)
-        #expect(twoCompletions.shouldShowCompletionBadge)
+        #expect(completedWindow.primaryState == .unread)
+        #expect(completedWindow.unreadCompletionCount == 1)
+        #expect(!completedWindow.shouldShowCompletionBadge)
+        #expect(TaskCompletionAlert.shouldPlay(previous: rootStillRunning, current: completedWindow))
+        #expect(!TaskCompletionAlert.shouldPlay(previous: completedWindow, current: completedWindow))
+    }
+
+    @Test func disappearingChildLogDoesNotDuplicateAnUnreadRootTurn() {
+        let start = Date(timeIntervalSince1970: 1_500)
+        var reducer = AgentActivityReducer(startedAt: start)
+        let root = task(.codex, "root", .completed, start.addingTimeInterval(1), groupID: "one")
+        let child = task(.codex, "child", .completed, start.addingTimeInterval(3), groupID: "one", isSubagent: true)
+        let both = reducer.apply([.codex: [root, child]])
+        #expect(both.unreadCompletionCount == 1)
+        let afterRemoval = reducer.apply([.codex: [root]])
+        #expect(afterRemoval.unreadCompletionCount == 1)
+        #expect(!TaskCompletionAlert.shouldPlay(previous: both, current: afterRemoval))
+        #expect(reducer.apply([.codex: [root, child]]).unreadCompletionCount == 1)
+        #expect(reducer.acknowledge(provider: .codex, at: start.addingTimeInterval(4)).unreadCompletionCount == 0)
+        #expect(reducer.apply([.codex: [root]]).unreadCompletionCount == 0)
+        let next = task(.codex, "root", .completed, start.addingTimeInterval(5), groupID: "one")
+        #expect(reducer.apply([.codex: [next]]).unreadCompletionCount == 1)
+
+        var duringWork = AgentActivityReducer(startedAt: start)
+        _ = duringWork.acknowledge(provider: .codex, at: start.addingTimeInterval(2))
+        #expect(duringWork.apply([.codex: [root, child]]).unreadCompletionCount == 1)
     }
 
     @Test func reducerKeepsCompletionIndependentFromDominantActiveState() {
@@ -121,8 +150,8 @@ struct AgentActivityTests {
             .codex: [
                 task(.codex, "running", .thinking, startedAt.addingTimeInterval(1)),
                 task(.codex, "done", .completed, startedAt.addingTimeInterval(2)),
-            ],
-            .claude: [task(.claude, "question", .attention, startedAt.addingTimeInterval(3))],
+                task(.codex, "question", .attention, startedAt.addingTimeInterval(3)),
+            ]
         ]
 
         let first = reducer.apply(activities)
@@ -134,39 +163,37 @@ struct AgentActivityTests {
         #expect(reducer.apply(activities).unreadCompletionCount == 1)
 
         let withError = reducer.apply(activities.merging([
-            .kimi: [task(.kimi, "failed", .error, startedAt.addingTimeInterval(4))],
-        ]) { _, new in new })
+            .codex: [task(.codex, "failed", .error, startedAt.addingTimeInterval(4))],
+        ]) { old, new in old + new })
         #expect(withError.primaryState == .error)
         #expect(withError.unreadCompletionCount == 1)
     }
 
-    @Test func reducerAcknowledgesOnlyActivatedProviderAndUsesActivationWatermark() {
+    @Test func reducerAcknowledgesCompletionsAndUsesActivationWatermark() {
         let startedAt = Date(timeIntervalSince1970: 3_000)
         var reducer = AgentActivityReducer(startedAt: startedAt)
         let completions: [UsageProvider: [AgentTaskActivity]] = [
-            .codex: [task(.codex, "codex-done", .completed, startedAt.addingTimeInterval(2))],
-            .claude: [task(.claude, "claude-done", .completed, startedAt.addingTimeInterval(3))],
+            .codex: [task(.codex, "first", .completed, startedAt.addingTimeInterval(2)),
+                     task(.codex, "second", .completed, startedAt.addingTimeInterval(3))]
         ]
 
         #expect(reducer.apply(completions).unreadCompletionCount == 2)
         let afterCodexActivation = reducer.acknowledge(provider: .codex, at: startedAt.addingTimeInterval(4))
-        #expect(afterCodexActivation.unreadCompletionCount == 1)
-        #expect(afterCodexActivation.providerSummaries[.claude]?.unreadCompletionCount == 1)
+        #expect(afterCodexActivation.unreadCompletionCount == 0)
 
         let foregroundCompletion = reducer.apply([
             .codex: [task(.codex, "completed-while-frontmost", .completed, startedAt.addingTimeInterval(5))],
-            .claude: completions[.claude] ?? [],
         ])
-        #expect(foregroundCompletion.unreadCompletionCount == 2)
+        #expect(foregroundCompletion.unreadCompletionCount == 1)
 
         let afterReturning = reducer.acknowledge(provider: .codex, at: startedAt.addingTimeInterval(6))
-        #expect(afterReturning.unreadCompletionCount == 1)
+        #expect(afterReturning.unreadCompletionCount == 0)
 
-        _ = reducer.acknowledge(provider: .kimi, at: startedAt.addingTimeInterval(8))
+        _ = reducer.acknowledge(provider: .codex, at: startedAt.addingTimeInterval(8))
         let discoveredAfterActivation = reducer.apply([
-            .kimi: [task(.kimi, "polled-late", .completed, startedAt.addingTimeInterval(7))],
+            .codex: [task(.codex, "polled-late", .completed, startedAt.addingTimeInterval(7))],
         ])
-        #expect(discoveredAfterActivation.providerSummaries[.kimi]?.unreadCompletionCount == 0)
+        #expect(discoveredAfterActivation.providerSummaries[.codex]?.unreadCompletionCount == 0)
     }
 
     @Test func reducerAcknowledgesExistingErrorsButShowsLaterErrors() {
@@ -182,31 +209,22 @@ struct AgentActivityTests {
         #expect(reducer.apply([.codex: [firstError, laterError]]).primaryState == .error)
     }
 
-    @Test func reducerIgnoresKimiSharedFileTimestampChangesUntilStateTransitions() {
-        let startedAt = Date(timeIntervalSince1970: 4_000)
-        var reducer = AgentActivityReducer(startedAt: startedAt)
-        let historical = task(.kimi, "old-completion", .completed, startedAt.addingTimeInterval(-10))
-        #expect(reducer.apply([.kimi: [historical]]).unreadCompletionCount == 0)
-
-        let timestampOnlyChange = task(.kimi, "old-completion", .completed, startedAt.addingTimeInterval(2))
-        #expect(reducer.apply([.kimi: [timestampOnlyChange]]).unreadCompletionCount == 0)
-        #expect(reducer.apply([.kimi: [task(.kimi, "old-completion", .thinking, startedAt.addingTimeInterval(3))]]).thinkingCount == 1)
-        #expect(reducer.apply([.kimi: [task(.kimi, "old-completion", .completed, startedAt.addingTimeInterval(4))]]).unreadCompletionCount == 1)
-    }
-
     @Test func codexReaderReturnsConcurrentRollouts() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let day = root.appendingPathComponent("2026/07/18", isDirectory: true)
         try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let now = try #require(parse("2026-07-18T13:00:10.000Z"))
+        let taskWindowID = "root-task"
         let running = day.appendingPathComponent("running.jsonl")
         let completed = day.appendingPathComponent("completed.jsonl")
         try write(lines([
+            sessionMeta(sessionID: taskWindowID),
             event("2026-07-18T13:00:00.000Z", type: "task_started"),
             event("2026-07-18T13:00:01.000Z", type: "agent_reasoning"),
         ]), to: running, date: now)
         try write(lines([
+            sessionMeta(sessionID: taskWindowID, parentThreadID: taskWindowID, threadSource: "subagent"),
             event("2026-07-18T13:00:00.000Z", type: "task_started"),
             event("2026-07-18T13:00:02.000Z", type: "task_complete"),
         ]), to: completed, date: now)
@@ -215,61 +233,48 @@ struct AgentActivityTests {
         let states = Dictionary(uniqueKeysWithValues: activities.map { ($0.taskID, $0.state) })
         #expect(states[running.path] == .thinking)
         #expect(states[completed.path] == .completed)
+        let rootTask = try #require(activities.first { $0.taskID == running.path })
+        let childTask = try #require(activities.first { $0.taskID == completed.path })
+        #expect(rootTask.completionGroupID == taskWindowID)
+        #expect(!rootTask.isSubagent)
+        #expect(childTask.completionGroupID == taskWindowID)
+        #expect(childTask.isSubagent)
     }
 
-    @Test func claudeReaderReturnsMultipleSessionsAndDeduplicatesLegacyCache() throws {
+    @Test func codexReaderFindsActiveSessionInItsOriginalOlderDateFolder() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let descriptors = root.appendingPathComponent("activities", isDirectory: true)
-        try FileManager.default.createDirectory(at: descriptors, withIntermediateDirectories: true)
+        let originalDay = root.appendingPathComponent("2026/10/10", isDirectory: true)
+        try FileManager.default.createDirectory(at: originalDay, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let now = try #require(parse("2026-07-18T13:00:10.000Z"))
-        let transcriptA = root.appendingPathComponent("a.jsonl")
-        let transcriptB = root.appendingPathComponent("b.jsonl")
-        try write(lines([
-            claude("2026-07-18T13:00:00.000Z", type: "user"),
-            claudeAssistant("2026-07-18T13:00:01.000Z", tool: "Bash"),
-        ]), to: transcriptA, date: now)
-        try write(lines([
-            claude("2026-07-18T13:00:00.000Z", type: "user"),
-            claudeAssistant("2026-07-18T13:00:02.000Z", stopReason: "end_turn"),
-        ]), to: transcriptB, date: now)
-        let descriptorA = #"{"sessionID":"a","transcriptPath":"\#(transcriptA.path)"}"#
-        let descriptorB = #"{"sessionID":"b","transcriptPath":"\#(transcriptB.path)"}"#
-        try write(descriptorA, to: descriptors.appendingPathComponent("a.json"), date: now)
-        try write(descriptorB, to: descriptors.appendingPathComponent("b.json"), date: now)
-        let legacy = root.appendingPathComponent("legacy.json")
-        try write(descriptorB, to: legacy, date: now)
 
-        let activities = ClaudeActivityReader.read(
-            activityDirectory: descriptors,
-            legacyActivityURL: legacy,
-            startedAt: now.addingTimeInterval(-20),
+        let now = try #require(parse("2026-10-14T13:00:10.000Z"))
+        let session = originalDay.appendingPathComponent("long-lived-thread.jsonl")
+        try write(lines([
+            sessionMeta(sessionID: "long-lived-thread"),
+            event("2026-10-14T13:00:00.000Z", type: "task_started"),
+            event("2026-10-14T13:00:01.000Z", type: "agent_reasoning"),
+        ]), to: session, date: now.addingTimeInterval(-1))
+
+        let activities = CodexActivityReader.read(
+            sessionsRoot: root,
+            startedAt: now.addingTimeInterval(-60),
             now: now)
-        let states = Dictionary(uniqueKeysWithValues: activities.map { ($0.taskID, $0.state) })
-        #expect(states.count == 2)
-        #expect(states["a"] == .thinking)
-        #expect(states["b"] == .completed)
+        let monitored = CodexActivityReader.monitorURLs(root: root, now: now)
+
+        #expect(activities.first(where: { $0.taskID == session.path })?.state == .thinking)
+        #expect(monitored.contains(where: {
+            $0.resolvingSymlinksInPath().path == session.resolvingSymlinksInPath().path
+        }))
     }
 
-    @Test func kimiReaderPreservesPerConversationStates() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let status = directory.appendingPathComponent("conversation-statuses.json")
-        let errors = directory.appendingPathComponent("conversation-errors.json")
-        let startedAt = Date(timeIntervalSince1970: 5_000)
-        try write(#"{"running":"running","question":"blocked","done":"completed"}"#, to: status, date: startedAt.addingTimeInterval(5))
-        try write("{}", to: errors, date: startedAt)
+    @Test func codexSessionMetadataGroupsSubagentsWithTheirRootTask() {
+        let root = CodexActivityReader.sessionMetadata(data: Data(#"{"type":"session_meta","payload":{"session_id":"root-task","thread_source":"user"}}"#.utf8))
+        #expect(root.completionGroupID == "root-task")
+        #expect(!root.isSubagent)
 
-        let activities = KimiActivityReader.read(
-            statusURL: status,
-            errorURL: errors,
-            startedAt: startedAt,
-            now: startedAt.addingTimeInterval(6))
-        let states = Dictionary(uniqueKeysWithValues: activities.map { ($0.taskID, $0.state) })
-        #expect(states["running"] == .thinking)
-        #expect(states["question"] == .attention)
-        #expect(states["done"] == .completed)
+        let subagent = CodexActivityReader.sessionMetadata(data: Data(#"{"type":"session_meta","payload":{"session_id":"root-task","parent_thread_id":"root-task","thread_source":"subagent","source":{"subagent":{"other":"guardian"}}}}"#.utf8))
+        #expect(subagent.completionGroupID == "root-task")
+        #expect(subagent.isSubagent)
     }
 
     @Test func planCompletionWaitsForImplementationApprovalUntilNextTurn() throws {
@@ -306,12 +311,12 @@ struct AgentActivityTests {
         #expect(resolved.state == .completed)
     }
 
-    @Test func collapsedHUDModeUsesIdleLayoutOnlyWithoutActivity() {
-        #expect(CollapsedHUDMode(activityState: .idle) == .idle)
-        #expect(CollapsedHUDMode(activityState: .thinking) == .active(.thinking))
-        #expect(CollapsedHUDMode(activityState: .attention) == .active(.attention))
-        #expect(CollapsedHUDMode(activityState: .error) == .active(.error))
-        #expect(CollapsedHUDMode(activityState: .unread) == .active(.completion))
+    @Test func activityPhasesSelectTheSameThemeInBothLayouts() {
+        #expect(ActivityVisualTheme(state: .idle) == nil)
+        #expect(ActivityVisualTheme(state: .thinking) == .thinking)
+        #expect(ActivityVisualTheme(state: .attention) == .attention)
+        #expect(ActivityVisualTheme(state: .error) == .error)
+        #expect(ActivityVisualTheme(state: .unread) == .completion)
     }
 
     @Test func activityLabelsCoverBothLanguages() {
@@ -323,56 +328,46 @@ struct AgentActivityTests {
         #expect(AgentActivityState.error.label(language: .english) == "Error")
     }
 
-    @Test func collapsedStatusPresentationAvoidsUnreadCountDuplication() {
-        let single = CollapsedStatusPresentation(
-            state: .unread,
-            unreadCompletionCount: 1,
-            language: .english)
-        #expect(single.fullLabel == "Unread")
-        #expect(!single.isCompletionCountOnly)
-        #expect(single.visibleCompletionCount == nil)
-
-        let multiple = CollapsedStatusPresentation(
-            state: .unread,
-            unreadCompletionCount: 2,
-            language: .english)
-        #expect(multiple.isCompletionCountOnly)
-        #expect(multiple.completionCountText == "2")
-
-        let capped = CollapsedStatusPresentation(
-            state: .unread,
-            unreadCompletionCount: 12,
-            language: .english)
-        #expect(capped.completionCountText == "9+")
+    @Test func aSingleResultAndCombinedStateNeverDuplicateTheCount() {
+        for theme in [ActivityVisualTheme.completion, .thinking, .attention, .error] {
+            for count in [1, 2, 9, 10, 99, 122] {
+                let view = RailActivityPresentation(theme: theme, unread: count)
+                let numbers = [view.centerCount, view.badge].compactMap { $0 }
+                #expect(numbers == [count > 99 ? "99+" : String(count)])
+            }
+        }
     }
 
-    @Test func collapsedStatusPresentationUsesThinkingFallbackWithInlineCount() {
-        let thinking = CollapsedStatusPresentation(
-            state: .thinking,
-            unreadCompletionCount: 3,
-            language: .english)
-        #expect(thinking.fullLabel == "Thinking")
-        #expect(thinking.compactLabel == "THK")
-        #expect(thinking.showsInlineCompletionCount)
-        #expect(thinking.completionCountText == "3")
-
-        let chineseThinking = CollapsedStatusPresentation(
-            state: .thinking,
-            unreadCompletionCount: 1,
-            language: .chinese)
-        #expect(chineseThinking.compactLabel == "思考")
-
-        let input = CollapsedStatusPresentation(
-            state: .attention,
-            unreadCompletionCount: 1,
-            language: .english)
-        #expect(input.fullLabel == "Input")
-        #expect(input.compactLabel == "Input")
-        #expect(input.showsInlineCompletionCount)
-        #expect(CollapsedStatusPresentation.capsuleHeight == 20)
+    @Test func activeThemesHaveDistinctSpinningColors() {
+        for light in [false, true] {
+            let colors = [ActivityVisualTheme.thinking, .attention, .error, .completion]
+                .map { $0.ringColors(light: light).head }
+            for i in colors.indices {
+                for j in colors.indices where i != j { #expect(colors[i] != colors[j]) }
+            }
+        }
     }
 
-    @Test func starlightPreferencesAndTextureConfigurationUseExpectedDefaults() throws {
+    @Test func retiringStylePreferencePreservesOtherAppearanceAndPlacementSettings() throws {
+        let name = "CodexUsageHUDTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("light", forKey: DefaultsKey.theme)
+        defaults.set("chinese", forKey: DefaultsKey.language)
+        defaults.set(215, forKey: DefaultsKey.railMidY)
+        defaults.set("left", forKey: DefaultsKey.snapEdge)
+        for oldStyle in ["classic", "compact"] {
+            defaults.set(oldStyle, forKey: "appearance.rail.style")
+            AppPreferencesMigration.apply(to: defaults)
+            #expect(defaults.object(forKey: "appearance.rail.style") == nil)
+            #expect(defaults.string(forKey: DefaultsKey.theme) == "light")
+            #expect(defaults.string(forKey: DefaultsKey.language) == "chinese")
+            #expect(defaults.integer(forKey: DefaultsKey.railMidY) == 215)
+            #expect(defaults.string(forKey: DefaultsKey.snapEdge) == "left")
+        }
+    }
+
+    @Test func retiredActivityEffectPreferenceIsCleared() throws {
         #expect(L10n.text(.restoreSevenDaysCompact, language: .chinese) == "近7日")
         #expect(L10n.text(.restoreSevenDaysCompact, language: .english) == "7D")
 
@@ -382,20 +377,6 @@ struct AgentActivityTests {
         defaults.set("pulsingLight", forKey: "appearance.activity.effect")
         AppPreferencesMigration.apply(to: defaults)
         #expect(defaults.object(forKey: "appearance.activity.effect") == nil)
-
-        let compact = StarlightTextureKey(
-            theme: .thinking,
-            usesLightSurface: false,
-            size: CGSize(width: 64, height: 104),
-            scale: 2)
-        let expanded = StarlightTextureKey(
-            theme: .thinking,
-            usesLightSurface: false,
-            size: CGSize(width: 64, height: 188),
-            scale: 2)
-        #expect(compact != expanded)
-        #expect(compact.renderSize.width > 64)
-        #expect(compact.renderSize.height > 104)
     }
 
     @Test func tokenUsageTrendKeepsHistoryAndCalculatesRecentSevenDaySummary() {
@@ -532,14 +513,25 @@ struct AgentActivityTests {
         #expect(restored < expandedWindowMidY)
     }
 
-    @Test func hudWindowMotionSynchronizesBothEdgeTransitions() {
-        #expect(HUDWindowMotion.transitionDuration == 0.24)
-        #expect(HUDWindowMotion.duration(isCollapsed: true, reducesMotion: false) == 0.24)
-        #expect(HUDWindowMotion.duration(isCollapsed: false, reducesMotion: false) == 0.24)
-        #expect(HUDWindowMotion.snapDuration(reducesMotion: false) == 0.16)
+    @Test func hudWindowMotionRespondsToDistanceAndReduceMotion() {
+        let collapse = HUDWindowMotion.duration(isCollapsed: true, reducesMotion: false)
+        let expand = HUDWindowMotion.duration(isCollapsed: false, reducesMotion: false)
+        let near = HUDWindowMotion.snapDuration(distance: 8, reducesMotion: false)
+        let far = HUDWindowMotion.snapDuration(distance: 1_200, reducesMotion: false)
+        #expect(collapse > 0 && collapse < expand)
+        #expect(expand <= 0.32)
+        #expect(near > 0 && near < far && far <= 0.32)
         #expect(HUDWindowMotion.duration(isCollapsed: true, reducesMotion: true) == 0)
         #expect(HUDWindowMotion.duration(isCollapsed: false, reducesMotion: true) == 0)
-        #expect(HUDWindowMotion.snapDuration(reducesMotion: true) == 0)
+        #expect(HUDWindowMotion.snapDuration(distance: 100, reducesMotion: true) == 0)
+    }
+
+    @Test func hudWindowDragMapsSwiftUICoordinatesToScreenOrigin() {
+        let movedOrigin = HUDWindowPlacement.originAfterDrag(
+            startOrigin: CGPoint(x: 120, y: 240),
+            translation: CGSize(width: 36, height: -52))
+
+        #expect(movedOrigin == CGPoint(x: 156, y: 292))
     }
 
     @Test func hudWindowHorizontalResizeKeepsAttachedEdgeStationary() {
@@ -573,27 +565,23 @@ struct AgentActivityTests {
         #expect(rightCollapsedX + collapsedWidth == rightExpandedX + expandedWidth)
     }
 
-    @Test func hudWindowTransitionAnimatesOnlyAnchoredWidth() {
-        let current = NSRect(x: 1374, y: 300, width: 68, height: 230)
-        let target = NSRect(x: 1078, y: 200, width: 364, height: 434)
-
-        let rightStart = HUDWindowPlacement.widthOnlyTransitionStart(
-            currentFrame: current,
-            targetFrame: target,
-            edge: .right)
-        #expect(rightStart.maxX == target.maxX)
-        #expect(rightStart.width == current.width)
-        #expect(rightStart.minY == target.minY)
-        #expect(rightStart.height == target.height)
-
-        let leftStart = HUDWindowPlacement.widthOnlyTransitionStart(
-            currentFrame: current,
-            targetFrame: target,
-            edge: .left)
-        #expect(leftStart.minX == target.minX)
-        #expect(leftStart.width == current.width)
-        #expect(leftStart.minY == target.minY)
-        #expect(leftStart.height == target.height)
+    @Test func hudWindowTransitionPreservesBothFramesAtEitherScreenEdge() {
+        let visible = CGRect(x: -1440, y: -700, width: 1440, height: 900)
+        for edge in [HUDSnapEdge.left, .right] {
+            let rail = HUDWindowPlacement.frame(
+                size: CGSize(width: 48, height: 228), edge: edge, midY: -560, visible: visible)
+            let detail = HUDWindowPlacement.frame(
+                size: CGSize(width: 360, height: 430), edge: edge, midY: rail.midY, visible: visible)
+            let canvas = rail.union(detail)
+            let start = HUDWindowPlacement.contentRect(window: rail, canvas: canvas, shoulder: HUDPanelConfiguration.railShoulder)
+            let end = HUDWindowPlacement.contentRect(window: detail, canvas: canvas, shoulder: 0)
+            #expect(start.size == CGSize(width: 48, height: 180))
+            #expect(end.size == detail.size)
+            #expect(start.minX + canvas.minX == rail.minX)
+            #expect(canvas.maxY - start.midY == rail.midY)
+            #expect(edge == .left ? start.minX == end.minX : start.maxX == end.maxX)
+            #expect(visible.contains(canvas))
+        }
     }
 
     @Test func tokenChartInteractionPolicySeparatesTrackpadAndMouseInput() {
@@ -637,22 +625,6 @@ struct AgentActivityTests {
         view.invalidateInputLifecycle()
         #expect(view.gestureRecognizers.isEmpty)
         #expect(view.magnificationRecognizerForTesting == nil)
-    }
-
-    @Test func starlightUsesDistinctMotionProfiles() {
-        let thinking = StarlightMotionProfile.profile(for: .thinking)
-        let attention = StarlightMotionProfile.profile(for: .attention)
-        let error = StarlightMotionProfile.profile(for: .error)
-        let completion = StarlightMotionProfile.profile(for: .completion)
-        #expect(thinking != attention)
-        #expect(error.speed > thinking.speed)
-        #expect(attention.speed < thinking.speed)
-        #expect(attention.pulseCadence != nil)
-        #expect(thinking.pulseCadence == nil)
-        #expect(error.pulseCadence == nil)
-        #expect(completion.speed == 0.62)
-        #expect(completion.pulseCadence == nil)
-        #expect(completion.scaleDepth > thinking.scaleDepth)
     }
 
     @Test func tokenChartRenderWindowClipsOutsidePointsAndInterpolatesBoundaries() throws {
@@ -720,23 +692,6 @@ struct AgentActivityTests {
             })
             #expect(rendered.yDomain.lowerBound < 0)
         }
-    }
-
-    @Test func fileTailReaderReusesAndExtendsCachedTail() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("activity.jsonl")
-        try Data("{\"value\":1}\n".utf8).write(to: url)
-        #expect(String(data: try #require(FileTailReader.read(url: url)), encoding: .utf8) == "{\"value\":1}\n")
-
-        let handle = try FileHandle(forWritingTo: url)
-        try handle.seekToEnd()
-        try handle.write(contentsOf: Data("{\"value\":2}\n".utf8))
-        try handle.close()
-        let appended = try #require(FileTailReader.read(url: url))
-        #expect(String(data: appended, encoding: .utf8) == "{\"value\":1}\n{\"value\":2}\n")
     }
 
     @Test func tokenUsageTrendUsesStatFallbackForSparseOrMissingData() {
@@ -824,31 +779,38 @@ struct AgentActivityTests {
         #"{"timestamp":"\#(timestamp)","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"<proposed_plan>Plan</proposed_plan>"}]}}"#
     }
 
+    private func sessionMeta(
+        sessionID: String,
+        parentThreadID: String? = nil,
+        threadSource: String = "user"
+    ) -> String {
+        let parent = parentThreadID.map { #","parent_thread_id":"\#($0)""# } ?? ""
+        return #"{"type":"session_meta","payload":{"session_id":"\#(sessionID)","thread_source":"\#(threadSource)"\#(parent)}}"#
+    }
+
     private func responseError(_ timestamp: String) -> String {
         #"{"timestamp":"\#(timestamp)","type":"response_item","payload":{"type":"function_call_output","error":{"message":"failed"}}}"#
-    }
-
-    private func claude(_ timestamp: String, type: String) -> String {
-        #"{"timestamp":"\#(timestamp)","type":"\#(type)","message":{"content":"hello"}}"#
-    }
-
-    private func claudeAssistant(_ timestamp: String, tool: String? = nil, stopReason: String? = nil) -> String {
-        let content: String
-        if let tool {
-            content = #"[{"type":"tool_use","name":"\#(tool)"}]"#
-        } else {
-            content = #"[{"type":"text","text":"done"}]"#
-        }
-        let stop = stopReason.map { #", "stop_reason":"\#($0)""# } ?? ""
-        return #"{"timestamp":"\#(timestamp)","type":"assistant","message":{"content":\#(content)\#(stop)}}"#
     }
 
     private func lines(_ values: [String]) -> Data {
         Data(values.joined(separator: "\n").utf8)
     }
 
-    private func task(_ provider: UsageProvider, _ id: String, _ state: AgentActivitySourceState, _ date: Date) -> AgentTaskActivity {
-        AgentTaskActivity(provider: provider, taskID: id, state: state, updatedAt: date)
+    private func task(
+        _ provider: UsageProvider,
+        _ id: String,
+        _ state: AgentActivitySourceState,
+        _ date: Date,
+        groupID: String? = nil,
+        isSubagent: Bool = false
+    ) -> AgentTaskActivity {
+        AgentTaskActivity(
+            provider: provider,
+            taskID: id,
+            state: state,
+            updatedAt: date,
+            completionGroupID: groupID,
+            isSubagent: isSubagent)
     }
 
     private func parse(_ value: String) -> Date? {

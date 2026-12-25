@@ -1,47 +1,27 @@
 import AppKit
-import Darwin
 import Foundation
 import OSLog
 import UserNotifications
 
 @MainActor
 final class UsageViewModel: ObservableObject {
-    @Published private var snapshots: [UsageProvider: UsageSnapshot] = [:]
-    @Published private var errors: [UsageProvider: String] = [:]
-    @Published private(set) var selectedProvider: UsageProvider
+    @Published private(set) var snapshot: UsageSnapshot?
+    @Published private(set) var lastError: String?
     @Published private(set) var isRefreshing = false
-    @Published private(set) var nextRefreshAt: Date?
-    @Published private(set) var bridgeStatus: ClaudeBridgeStatus = .disabled
-    @Published private(set) var claudeConnectionState: ClaudeConnectionState = .idle
     @Published private(set) var activitySummary: AgentActivitySummary = .empty
     @Published private(set) var permitsActiveWork = true
-
-    var snapshot: UsageSnapshot? { snapshots[selectedProvider] }
-    var lastError: String? { errors[selectedProvider] }
-    var activityState: AgentActivityState { activitySummary.primaryState }
-    var unreadCompletionCount: Int { activitySummary.unreadCompletionCount }
-    var shouldOfferClaudeConnection: Bool {
-        guard selectedProvider == .claude else { return false }
-        return snapshot?.primaryWindow == nil && snapshot?.secondaryWindow == nil
-    }
-
+    @Published private(set) var conservesEnergy = false
+    private(set) var loadingWindow = UserDefaults.standard.string(forKey: DefaultsKey.lastSingleWindow)
+        .flatMap(UsageWindowKind.init(rawValue:))
+    private(set) var codexTokenTrend = TokenUsageTrend(buckets: nil)
     private let logger = Logger(subsystem: AppMetadata.bundleIdentifier, category: "usage")
     private let codexService = UsageService()
-    private let claudeService = ClaudeUsageService()
-    private let kimiService = KimiUsageService()
-    private let claudeConnectionService = ClaudeConnectionService()
     private var refreshTask: Task<Void, Never>?
     private var refreshTimerTask: Task<Void, Never>?
-    private var powerResumeTask: Task<Void, Never>?
-    private var claudeReloadTask: Task<Void, Never>?
     private var activationObserver: NSObjectProtocol?
     private var applicationClickMonitor: Any?
-    private var cacheMonitor: DispatchSourceFileSystemObject?
-    private var cacheMonitorDescriptor: Int32 = -1
-    private var lastClaudeUsageCacheModification: Date?
     private var hasStarted = false
-    private var notifiedProviders = Set<UsageProvider>()
-    private let activityStartedAt: Date
+    private var limitReported = false
     private let activityMonitor: AgentActivityMonitor
     private let powerCoordinator = ApplicationPowerCoordinator()
     private var activityReducer: AgentActivityReducer
@@ -53,17 +33,15 @@ final class UsageViewModel: ObservableObject {
 
     init() {
         let startedAt = Date()
-        activityStartedAt = startedAt
         activityMonitor = AgentActivityMonitor(startedAt: startedAt)
         activityReducer = AgentActivityReducer(startedAt: startedAt)
-        let saved = UserDefaults.standard.string(forKey: DefaultsKey.selectedProvider)
-        selectedProvider = UsageProvider(rawValue: saved ?? "") ?? .codex
 #if DEBUG
         demoScenario = DemoPresentation.scenarioFromEnvironment
         if let demoScenario {
             let presentation = DemoPresentation(scenario: demoScenario)
-            selectedProvider = .codex
-            snapshots = [.codex: presentation.snapshot]
+            let sample = presentation.snapshot
+            snapshot = sample
+            codexTokenTrend = TokenUsageTrend(buckets: sample.tokenUsage?.dailyUsageBuckets)
             activitySummary = presentation.activitySummary
         }
 #endif
@@ -71,251 +49,117 @@ final class UsageViewModel: ObservableObject {
 
     func start() {
 #if DEBUG
-        if demoScenario != nil {
-            hasStarted = true
-            return
-        }
+        if demoScenario != nil { return }
 #endif
-        guard !hasStarted else {
-            logger.info("Refresh start skipped because the refresh loop is already active")
-            return
-        }
+        guard !hasStarted else { return }
         hasStarted = true
-        logger.info("Starting multi-provider usage refresh loop")
         powerCoordinator.start(
             onSuspend: { [weak self] in self?.suspendForPowerState() },
-            onResume: { [weak self] in self?.resumeAfterPowerState() })
-        configureClaudeBridge()
-        startClaudeCacheMonitor()
+            onResume: { [weak self] in self?.resumeAfterPowerState() },
+            onEnergyChange: { [weak self] conserve in
+                guard let self, self.conservesEnergy != conserve else { return }
+                self.conservesEnergy = conserve
+            })
         startActivityMonitor()
         startApplicationMonitor()
-        applyDisplaySource(for: NSWorkspace.shared.frontmostApplication, acknowledgesActivity: false)
+        updateForeground(NSWorkspace.shared.frontmostApplication, acknowledgesActivity: false)
         refreshNow()
-    }
-
-    func setCollapsed(_: Bool) {
-        if hasStarted, !isRefreshing {
-            scheduleNextRefresh()
-        }
     }
 
     func refreshNow() {
 #if DEBUG
         if demoScenario != nil { return }
 #endif
-        guard permitsActiveWork else { return }
-        hasStarted = true
-        isRefreshing = true
-        logger.info("Manual multi-provider usage refresh requested")
+        guard permitsActiveWork, !isRefreshing, hasStarted else { return }
         refreshTimerTask?.cancel()
-        refreshTask?.cancel()
+        isRefreshing = true
         refreshTask = Task { [weak self] in
-            await self?.refreshAll(forceAll: true)
+            guard let self, !Task.isCancelled else { return }
+            await self.refreshCodex()
+            guard !Task.isCancelled, self.permitsActiveWork else { return }
+            self.isRefreshing = false
+            self.refreshTask = nil
+            self.scheduleNextRefresh()
         }
     }
 
     func refreshSettingsChanged() {
-        guard hasStarted, !isRefreshing else {
-            return
-        }
-        logger.info("Refresh settings changed; rescheduling timer")
+        guard hasStarted, !isRefreshing else { return }
         scheduleNextRefresh()
     }
 
-    func displaySourceChanged() {
-        applyDisplaySource(for: NSWorkspace.shared.frontmostApplication, acknowledgesActivity: false)
-    }
-
-    func setClaudeMonitoringEnabled(_ enabled: Bool) {
-        bridgeStatus = ClaudeBridgeService.configure(enabled: enabled)
-        if enabled {
-            startClaudeCacheMonitor()
-            reloadClaudeCache()
-        }
-    }
-
-    func setClaudeOAuthEnabled(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: DefaultsKey.claudeOAuthEnabled)
-        if !enabled { claudeConnectionState = .idle }
-        refreshNow()
-    }
-
-    func connectClaude() {
-        guard claudeConnectionState != .connecting else { return }
-        claudeConnectionState = .connecting
-        errors.removeValue(forKey: .claude)
-        do {
-            try claudeConnectionService.connect { [weak self] result in
-                Task { @MainActor in
-                    guard let self else { return }
-                    switch result {
-                    case .success:
-                        UserDefaults.standard.set(true, forKey: DefaultsKey.claudeOAuthEnabled)
-                        self.claudeConnectionState = .connected
-                        self.refreshNow()
-                    case .failure(let error):
-                        self.claudeConnectionState = .failed(error.localizedDescription)
-                        self.errors[.claude] = error.localizedDescription
-                    }
-                }
-            }
-        } catch ClaudeConnectionError.cliMissing {
-            claudeConnectionState = .cliMissing
-        } catch {
-            claudeConnectionState = .failed(error.localizedDescription)
-            errors[.claude] = error.localizedDescription
-        }
-    }
-
     func shutdown() {
-        refreshTimerTask?.cancel()
-        refreshTimerTask = nil
-        powerResumeTask?.cancel()
-        powerResumeTask = nil
-        refreshTask?.cancel()
-        refreshTask = nil
-        claudeReloadTask?.cancel()
-        claudeReloadTask = nil
-        activityMonitor.stop()
+        hasStarted = false
+        suspendForPowerState()
         powerCoordinator.stop()
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
         }
         activationObserver = nil
-        stopApplicationClickMonitor()
-        stopClaudeCacheMonitor()
-        CodexAppServerClient.shared.stop()
-        claudeConnectionService.cancel()
-    }
-
-    private func refreshAll(forceAll: Bool = false) async {
-        guard permitsActiveWork, !Task.isCancelled else {
-            return
-        }
-
-        logger.info("Multi-provider usage refresh started")
-        isRefreshing = true
-        let providers = [selectedProvider] + UsageProvider.allCases.filter { $0 != selectedProvider }
-        for provider in providers {
-            guard permitsActiveWork, !Task.isCancelled else {
-                isRefreshing = false
-                return
-            }
-            guard forceAll || provider == selectedProvider || shouldRefreshBackground(provider) else {
-                continue
-            }
-            await refresh(provider)
-        }
-        isRefreshing = false
-        scheduleNextRefresh()
-    }
-
-    private func refresh(_ provider: UsageProvider) async {
-        switch provider {
-        case .codex: await refreshCodex()
-        case .claude: await refreshClaude()
-        case .kimi: await refreshKimi()
-        }
-    }
-
-    private func shouldRefreshBackground(_ provider: UsageProvider) -> Bool {
-        guard let snapshot = snapshots[provider] else { return true }
-        return Date().timeIntervalSince(snapshot.fetchedAt) >= 10 * 60
     }
 
     private func refreshCodex() async {
         do {
-            let fetched = try await codexService.fetchSnapshot(previous: snapshots[.codex])
-            snapshots[.codex] = fetched
-            errors.removeValue(forKey: .codex)
-            handleLimitNotification(snapshot: fetched)
-            let remaining = fetched.tightestRemainingPercent.map(UsagePercentFormatter.string) ?? "unknown"
-            logger.info("Codex usage refresh succeeded; source: \(fetched.source.rawValue, privacy: .public); tightest remaining percent: \(remaining, privacy: .public)")
-        } catch {
-            errors[.codex] = error.localizedDescription
-            logger.error("Codex usage refresh failed: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-
-    private func refreshClaude() async {
-        do {
-            let oauthEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.claudeOAuthEnabled)
-            let fetched = try await claudeService.fetchSnapshot(previous: snapshots[.claude], oauthEnabled: oauthEnabled)
-            snapshots[.claude] = fetched
-            errors.removeValue(forKey: .claude)
-            if oauthEnabled {
-                if fetched.source == .oauth {
-                    claudeConnectionState = .connected
-                } else if let sourceError = fetched.sourceError {
-                    claudeConnectionState = .failed(sourceError)
-                }
+            let fetched = try await codexService.fetchSnapshot(previous: snapshot)
+            // Most refreshes only change quota. Rebuild the chart when daily
+            // buckets, the local date or the time zone actually change.
+            let buckets = fetched.tokenUsage?.dailyUsageBuckets
+            let previous = snapshot
+            let resetAccountState = fetched.isSignedOut || (previous?.account != nil
+                && !UsageService.sameAccount(fetched.account, previous?.account))
+            if previous?.tokenUsage?.dailyUsageBuckets != buckets
+                || codexTokenTrend.calendar.timeZone != .current
+                || !codexTokenTrend.calendar.isDateInToday(previous?.fetchedAt ?? .distantPast) {
+                let trend = await Task.detached(priority: .utility) {
+                    TokenUsageTrend(buckets: buckets)
+                }.value
+                guard !Task.isCancelled, permitsActiveWork else { return }
+                codexTokenTrend = trend
             }
-            handleLimitNotification(snapshot: fetched)
-            let remaining = fetched.tightestRemainingPercent.map(UsagePercentFormatter.string) ?? "unknown"
-            logger.info("Claude usage refresh succeeded; source: \(fetched.source.rawValue, privacy: .public); tightest remaining percent: \(remaining, privacy: .public)")
-        } catch {
-            errors[.claude] = error.localizedDescription
-            if UserDefaults.standard.bool(forKey: DefaultsKey.claudeOAuthEnabled) {
-                claudeConnectionState = .failed(error.localizedDescription)
+            guard !Task.isCancelled, permitsActiveWork else { return }
+            if resetAccountState { limitReported = false }
+            let windows = fetched.displayWindows
+            let single = windows.count == 1 ? windows.first?.kind : nil
+            if !windows.isEmpty || resetAccountState, single != loadingWindow {
+                loadingWindow = single
+                UserDefaults.standard.set(single?.rawValue, forKey: DefaultsKey.lastSingleWindow)
             }
-            logger.error("Claude usage refresh failed: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-
-    private func refreshKimi() async {
-        do {
-            let fetched = try await kimiService.fetchSnapshot(previous: snapshots[.kimi])
-            snapshots[.kimi] = fetched
-            if let sourceError = fetched.sourceError {
-                errors[.kimi] = sourceError
-            } else {
-                errors.removeValue(forKey: .kimi)
+            snapshot = fetched
+            lastError = nil
+            if !fetched.quotaIsStale(interval: refreshSeconds) {
+                handleLimitNotification(snapshot: fetched)
             }
-            handleLimitNotification(snapshot: fetched)
-            let remaining = fetched.tightestRemainingPercent.map(UsagePercentFormatter.string) ?? "unknown"
-            logger.info("Kimi usage refresh succeeded; source: \(fetched.source.rawValue, privacy: .public); tightest remaining percent: \(remaining, privacy: .public)")
         } catch {
-            errors[.kimi] = error.localizedDescription
-            logger.error("Kimi usage refresh failed: \(error.localizedDescription, privacy: .public)")
+            guard !Task.isCancelled, permitsActiveWork else { return }
+            lastError = error.localizedDescription
+            logger.error("Codex usage refresh failed")
         }
     }
 
-    private func reloadClaudeCache() {
-        claudeReloadTask?.cancel()
-        claudeReloadTask = Task { [weak self] in
-            guard let self else { return }
-            await self.refreshClaude()
-        }
+    var refreshSeconds: TimeInterval {
+        let value = UserDefaults.standard.double(forKey: DefaultsKey.refreshSeconds)
+        return min(1_800, max(120, value))
     }
 
-    private func scheduleNextRefresh() {
+    var staleQuota: Bool {
+        lastError != nil || snapshot?.quotaIsStale(interval: refreshSeconds) == true
+    }
+
+    private func scheduleNextRefresh(after delay: TimeInterval? = nil) {
         refreshTimerTask?.cancel()
-        guard permitsActiveWork else {
-            nextRefreshAt = nil
-            return
-        }
-        let interval = refreshSeconds()
-        nextRefreshAt = Date().addingTimeInterval(interval)
-        logger.info("Next multi-provider refresh scheduled in \(Int(interval), privacy: .public) seconds")
-
+        guard permitsActiveWork, hasStarted else { return }
+        let now = Date()
+        // A single coalescible wake-up also covers a reset before the next poll.
+        let reset = snapshot?.displayWindows.compactMap { $0.window.resetsAt }
+            .filter { $0 > now }.min()?.timeIntervalSince(now)
+        let interval = delay ?? min(refreshSeconds, (reset ?? refreshSeconds) + 2)
+        let slack: Duration = conservesEnergy ? .seconds(5) : .seconds(1)
         refreshTimerTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .seconds(interval))
-            } catch {
-                return
-            }
-            await self?.refreshAll(forceAll: false)
+                try await Task.sleep(for: .seconds(interval), tolerance: slack)
+            } catch { return }
+            self?.refreshNow()
         }
-    }
-
-    private func refreshSeconds() -> TimeInterval {
-        let value = UserDefaults.standard.double(forKey: DefaultsKey.refreshSeconds)
-        return value > 0 ? value : 120
-    }
-
-    private func configureClaudeBridge() {
-        let enabled = UserDefaults.standard.bool(forKey: DefaultsKey.claudeMonitoringEnabled)
-        bridgeStatus = ClaudeBridgeService.configure(enabled: enabled)
     }
 
     private func startApplicationMonitor() {
@@ -329,16 +173,15 @@ final class UsageViewModel: ObservableObject {
         ) { [weak self] notification in
             let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             Task { @MainActor in
-                self?.applyDisplaySource(for: application, acknowledgesActivity: true)
+                self?.updateForeground(application, acknowledgesActivity: true)
             }
         }
     }
 
     private func updateApplicationClickMonitor() {
-        let needsMonitor = permitsActiveWork
-            && activitySummary.providerSummaries.values.contains {
-                $0.unreadCompletionCount > 0 || $0.errorCount > 0
-            }
+        let foreground = frontmostProvider.flatMap { activitySummary.providerSummaries[$0] }
+        let needsMonitor = permitsActiveWork &&
+            ((foreground?.unreadCompletionCount ?? 0) > 0 || (foreground?.errorCount ?? 0) > 0)
         if needsMonitor, applicationClickMonitor == nil {
             applicationClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
                 Task { @MainActor in
@@ -362,11 +205,13 @@ final class UsageViewModel: ObservableObject {
     }
 
     private func acknowledgeActivity(for provider: UsageProvider, at date: Date = Date()) {
-        activitySummary = activityReducer.acknowledge(provider: provider, at: date)
+        let summary = activityReducer.acknowledge(provider: provider, at: date)
+        guard summary != activitySummary else { return }
+        activitySummary = summary
         updateApplicationClickMonitor()
     }
 
-    private func applyDisplaySource(for application: NSRunningApplication?, acknowledgesActivity: Bool) {
+    private func updateForeground(_ application: NSRunningApplication?, acknowledgesActivity: Bool) {
         let activatedProvider = FrontmostApplicationProvider.provider(for: application?.bundleIdentifier)
         if acknowledgesActivity,
            let activatedProvider,
@@ -374,20 +219,7 @@ final class UsageViewModel: ObservableObject {
             acknowledgeActivity(for: activatedProvider)
         }
         frontmostProvider = activatedProvider
-        let rawMode = UserDefaults.standard.string(forKey: DefaultsKey.displaySource)
-        let mode = DisplaySourceMode(rawValue: rawMode ?? "") ?? .automatic
-
-        switch mode {
-        case .codex:
-            select(.codex)
-        case .claude:
-            select(.claude)
-        case .kimi:
-            select(.kimi)
-        case .automatic:
-            guard let provider = FrontmostApplicationProvider.provider(for: application?.bundleIdentifier) else { return }
-            select(provider)
-        }
+        updateApplicationClickMonitor()
     }
 
     private func startActivityMonitor() {
@@ -398,132 +230,52 @@ final class UsageViewModel: ObservableObject {
     }
 
     private func applyActivityReadings(_ readings: [UsageProvider: [AgentTaskActivity]]) {
-        activitySummary = activityReducer.apply(readings)
+        let previousSummary = activitySummary
+        let updatedSummary = activityReducer.apply(readings)
+        guard previousSummary != updatedSummary else { return }
+        activitySummary = updatedSummary
+#if DEBUG
+        if previousSummary.primaryState != updatedSummary.primaryState
+            || previousSummary.thinkingCount != updatedSummary.thinkingCount
+            || previousSummary.attentionCount != updatedSummary.attentionCount {
+            logger.info(
+                "Task activity changed: \(previousSummary.primaryState.rawValue, privacy: .public) -> \(updatedSummary.primaryState.rawValue, privacy: .public); running: \(updatedSummary.thinkingCount, privacy: .public); waiting: \(updatedSummary.attentionCount, privacy: .public)")
+        }
+#endif
+        if TaskCompletionAlert.shouldPlay(previous: previousSummary, current: updatedSummary) {
+            // This uses the user's selected macOS alert sound and needs no
+            // notification permission or bundled audio asset.
+            NSSound.beep()
+        }
         updateApplicationClickMonitor()
-    }
-
-    private func select(_ provider: UsageProvider) {
-        guard selectedProvider != provider else {
-            return
-        }
-        selectedProvider = provider
-        UserDefaults.standard.set(provider.rawValue, forKey: DefaultsKey.selectedProvider)
-        logger.info("Displayed usage provider changed to \(provider.rawValue, privacy: .public)")
-
-        guard hasStarted else {
-            return
-        }
-        if provider == .claude {
-            reloadClaudeCache()
-        } else if (snapshots[provider] == nil || shouldRefreshBackground(provider)), !isRefreshing {
-            refreshNow()
-        }
-    }
-
-    func openKimiLogin() {
-        let appURL = URL(fileURLWithPath: "/Applications/Kimi.app")
-        if FileManager.default.fileExists(atPath: appURL.path) {
-            NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
-        } else if let webURL = URL(string: "https://www.kimi.com") {
-            NSWorkspace.shared.open(webURL)
-        }
-    }
-
-    private func startClaudeCacheMonitor() {
-        guard permitsActiveWork, cacheMonitor == nil else {
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(at: ClaudeBridgePaths.supportDirectory, withIntermediateDirectories: true)
-        } catch {
-            logger.error("Unable to prepare Claude cache directory")
-            return
-        }
-
-        let descriptor = open(ClaudeBridgePaths.supportDirectory.path, O_EVTONLY)
-        guard descriptor >= 0 else {
-            return
-        }
-        cacheMonitorDescriptor = descriptor
-        lastClaudeUsageCacheModification = claudeUsageCacheModificationDate()
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: descriptor,
-            eventMask: [.write, .extend, .attrib, .rename],
-            queue: .main
-        )
-        source.setEventHandler { [weak self] in
-            guard let self else { return }
-            let modification = self.claudeUsageCacheModificationDate()
-            guard modification != self.lastClaudeUsageCacheModification else { return }
-            self.lastClaudeUsageCacheModification = modification
-            self.reloadClaudeCache()
-        }
-        source.setCancelHandler { [descriptor] in
-            close(descriptor)
-        }
-        cacheMonitor = source
-        source.resume()
-    }
-
-    private func stopClaudeCacheMonitor() {
-        cacheMonitor?.cancel()
-        cacheMonitor = nil
-        cacheMonitorDescriptor = -1
     }
 
     private func suspendForPowerState() {
         guard permitsActiveWork else { return }
-        logger.info("Suspending HUD background work for system power state")
         permitsActiveWork = false
-        nextRefreshAt = nil
         refreshTimerTask?.cancel()
         refreshTimerTask = nil
         refreshTask?.cancel()
         refreshTask = nil
-        claudeReloadTask?.cancel()
-        claudeReloadTask = nil
-        powerResumeTask?.cancel()
-        powerResumeTask = nil
+        isRefreshing = false
         activityMonitor.stop()
         stopApplicationClickMonitor()
-        stopClaudeCacheMonitor()
         CodexAppServerClient.shared.stop()
-        claudeConnectionService.cancel()
     }
 
     private func resumeAfterPowerState() {
-        guard !permitsActiveWork else { return }
-        logger.info("Resuming HUD background work after system wake")
+        guard !permitsActiveWork, hasStarted else { return }
         permitsActiveWork = true
-        startClaudeCacheMonitor()
         startActivityMonitor()
         updateApplicationClickMonitor()
-        powerResumeTask?.cancel()
-        powerResumeTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(1))
-            } catch {
-                return
-            }
-            guard let self, self.permitsActiveWork else { return }
-            if self.snapshots[self.selectedProvider] == nil
-                || self.shouldRefreshBackground(self.selectedProvider) {
-                self.isRefreshing = true
-                await self.refresh(self.selectedProvider)
-                self.isRefreshing = false
-            }
-            self.scheduleNextRefresh()
-        }
-    }
-
-    private func claudeUsageCacheModificationDate() -> Date? {
-        try? ClaudeBridgePaths.usageCache.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let age = Date().timeIntervalSince(snapshot?.fetchedAt ?? .distantPast)
+        scheduleNextRefresh(after: staleQuota ? 1 : max(1, refreshSeconds - age))
     }
 
     private func handleLimitNotification(snapshot: UsageSnapshot) {
         let provider = snapshot.provider
-        if snapshot.isLimitReached, !notifiedProviders.contains(provider) {
-            notifiedProviders.insert(provider)
+        if snapshot.isLimitReached, !limitReported {
+            limitReported = true
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else {
                     return
@@ -537,7 +289,7 @@ final class UsageViewModel: ObservableObject {
                 )
             }
         } else if !snapshot.isLimitReached {
-            notifiedProviders.remove(provider)
+            limitReported = false
         }
     }
 }

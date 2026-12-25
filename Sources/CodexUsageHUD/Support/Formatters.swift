@@ -43,6 +43,9 @@ enum HUDFormatters {
         guard let value else {
             return "-"
         }
+        if value >= 1_000_000_000 {
+            return String(format: "%.1fB", Double(value) / 1_000_000_000)
+        }
         if value >= 1_000_000 {
             let millions = Double(value) / 1_000_000
             return String(format: "%.1fM", millions)

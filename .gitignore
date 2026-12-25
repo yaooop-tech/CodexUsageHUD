@@ -3,3 +3,8 @@ dist/
 .DS_Store
 .swiftpm/
 release/
+
+# Local development sessions and scratch data
+/.codex/
+/work/
+/outputs/

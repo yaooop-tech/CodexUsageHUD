@@ -8,17 +8,10 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "CodexUsageHUD", targets: ["CodexUsageHUD"]),
-        .executable(name: "ClaudeUsageBridge", targets: ["ClaudeUsageBridge"])
+        .executable(name: "CodexUsageHUD", targets: ["CodexUsageHUD"])
     ],
     targets: [
-        .executableTarget(
-            name: "CodexUsageHUD",
-            linkerSettings: [.linkedLibrary("sqlite3")]),
-        .executableTarget(name: "ClaudeUsageBridge"),
-        .testTarget(
-            name: "CodexUsageHUDTests",
-            dependencies: ["CodexUsageHUD"],
-            linkerSettings: [.linkedLibrary("sqlite3")])
+        .executableTarget(name: "CodexUsageHUD"),
+        .testTarget(name: "CodexUsageHUDTests", dependencies: ["CodexUsageHUD"])
     ]
 )

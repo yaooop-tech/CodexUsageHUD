@@ -1,227 +1,124 @@
-# Codex Usage HUD
-
 <p align="center">
-  <img src="Resources/AppIcon.png" width="112" alt="Codex Usage HUD app icon">
+  <img src="Screenshots/v2.0.2/app-icon.png" width="104" alt="Codex Usage HUD app icon">
 </p>
-
+<h1 align="center">Codex Usage HUD</h1>
 <p align="center">
-  <strong>A native macOS usage monitor for Codex, Claude, and Kimi.</strong><br>
-  Track AI coding limits, reset times, token history, and task activity in a floating HUD.
+  See how much Codex quota you have left and when tasks finish, right at the edge of your Mac screen.
 </p>
-
 <p align="center">
-  <a href="https://github.com/yaooop-tech/CodexUsageHUD/releases/latest"><strong>Download latest release</strong></a>
-  · <a href="#screenshots">Screenshots</a>
+  <strong><a href="https://github.com/yaooop-tech/CodexUsageHUD/releases/download/v2.0.2/CodexUsageHUD-v2.0.2-macos-arm64.zip">Download for Apple silicon ↗</a></strong>
+  · <a href="#install">Install</a>
+  · <a href="#token-usage">Token usage</a>
   · <a href="#build-from-source">Build from source</a>
-  · <a href="https://github.com/yaooop-tech/CodexUsageHUD/issues/new/choose">Report an issue</a>
+  · <a href="README.zh-CN.md">简体中文</a>
+</p>
+<p align="center">
+  macOS 14+ &nbsp; · &nbsp; v2.0.2 &nbsp; · &nbsp; <a href="LICENSE">MIT license</a> &nbsp; · &nbsp; <a href="https://github.com/yaooop-tech/CodexUsageHUD/releases">All releases</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/yaooop-tech/CodexUsageHUD/releases/latest"><img src="https://img.shields.io/github/v/release/yaooop-tech/CodexUsageHUD?display_name=tag&sort=semver" alt="Latest release"></a>
-  <a href="https://github.com/yaooop-tech/CodexUsageHUD/actions/workflows/ci.yml"><img src="https://github.com/yaooop-tech/CodexUsageHUD/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <a href="https://github.com/yaooop-tech/CodexUsageHUD/blob/main/LICENSE"><img src="https://img.shields.io/github/license/yaooop-tech/CodexUsageHUD" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-111827" alt="macOS 14 or later">
-  <img src="https://img.shields.io/badge/Apple%20Silicon-preview-2563eb" alt="Apple Silicon preview">
+  <img src="Screenshots/v2.0.2/en-dark-dual-mixed-bottom.png" width="404" alt="Dark HUD with 64% of the five-hour limit and 37% of the weekly limit remaining">
+  <img src="Screenshots/v2.0.2/en-light-weekly-bottom.png" width="259" alt="Light HUD with a single weekly limit and 58% remaining">
 </p>
 
-<p align="center">
-  <img src="docs/social-preview.jpg" width="100%" alt="Codex Usage HUD showing AI coding usage windows and task activity on macOS">
-</p>
-
-> If this helps you keep track of AI coding limits, a ⭐ helps other Mac developers discover it.
-
-Codex Usage HUD is an independent open-source macOS utility by [yaooop-tech](https://github.com/yaooop-tech). It is not affiliated with, endorsed by, or supported by OpenAI, Anthropic, or Moonshot AI/Kimi.
-
-> **Preview note:** The downloadable build currently supports macOS 14 or later on Apple Silicon. It is ad-hoc signed but not Developer ID signed or Apple notarized, so macOS may show a first-launch security warning. The release page explains the safe **Open** / **Open Anyway** path.
-
-## Why this exists
-
-AI coding tools expose usage windows in different places. This app keeps the information visible at the edge of your desktop so you can check a five-hour window, weekly limit, reset time, or active task without leaving your coding flow.
-
-## Features
-
-### Codex usage monitor
-
-- Shows five-hour and weekly usage windows, reset information, and token history where available.
-- Falls back to weekly-only mode when the short usage window is unavailable.
-- Refreshes through a local Codex app-server connection with a local OAuth fallback.
-
-### Claude and Kimi usage tracking
-
-- Supports Claude Code / Claude Desktop through the user's enabled local status-line or OAuth connection.
-- Supports Kimi Desktop / Kimi Code through the user's existing local session.
-- Follows the frontmost supported app automatically, or stays locked to a selected provider.
-
-### Task activity at a glance
-
-- Aggregates running/thinking, completed-but-unread, needs-input, and error states.
-- Retains a completion reminder while another task keeps running.
-- Keeps the collapsed rail attached to the selected screen edge while expanding, collapsing, or resizing.
-- Offers an expanded view with usage cards, reset information, token history where available, appearance controls, refresh interval, and launch-at-login.
-
-## Supported providers
-
-| Provider | What the HUD can show | Local connection |
-| --- | --- | --- |
-| Codex | Five-hour/weekly usage, reset data, token history, task activity | Codex app-server with local OAuth fallback |
-| Claude Code / Claude Desktop | Five-hour/weekly usage, status-line session data, task activity | User-enabled status-line cache; optional OAuth monitoring |
-| Kimi Desktop / Kimi Code | Desktop and coding windows, monthly information where available, task activity | Existing local Kimi Desktop or Kimi Code session |
-
-The app recognizes the frontmost Codex, Claude Desktop, and Kimi Desktop apps in automatic mode. Each provider can also be selected manually in Settings.
-
-## Screenshots
-
-All screenshots use fixed demonstration data. They contain no real account, task, path, token, or personal usage information.
-
-### Default, collapsed
-
-| Five-hour + weekly | Weekly-only |
-| :---: | :---: |
-| <img src="Screenshots/01-dual-default.png" width="128" alt="Collapsed HUD with five-hour and weekly windows"> | <img src="Screenshots/02-weekly-only-default.png" width="128" alt="Collapsed weekly-only HUD"> |
-
-### Expanded
-
-| Five-hour + weekly | Weekly-only |
-| :---: | :---: |
-| <img src="Screenshots/03-dual-expanded.png" width="360" alt="Expanded HUD with five-hour and weekly windows"> | <img src="Screenshots/04-weekly-only-expanded.png" width="360" alt="Expanded weekly-only HUD"> |
-
-### Activity states
-
-| Multiple tasks running | Needs confirmation | One task completed | Running + multiple completed | Error |
-| :---: | :---: | :---: | :---: | :---: |
-| <img src="Screenshots/05-multitask-running.png" width="136" height="760" alt="多任务运行中"> | <img src="Screenshots/06-needs-confirmation.png" width="136" height="760" alt="任务待确认"> | <img src="Screenshots/07-single-task-completed.png" width="136" height="760" alt="单任务已完成"> | <img src="Screenshots/08-running-with-completions.png" width="136" height="760" alt="运行中且多个任务已完成"> | <img src="Screenshots/09-five-hour-weekly-error.png" width="136" height="760" alt="错误"> |
+> **First launch** · This free, independent project uses an ad hoc signature. The download has no Apple notarization, so macOS may block it. [Read the first-launch steps](#first-launch) before opening the app.
 
 ## Install
 
-1. Open the [latest release](https://github.com/yaooop-tech/CodexUsageHUD/releases/latest) and download the Apple Silicon ZIP.
-2. Unzip it and move **Codex Usage HUD.app** to Applications if you want.
-3. Right-click the app and choose **Open**. If Gatekeeper blocks it, open **System Settings → Privacy & Security** and choose **Open Anyway** after confirming the release source.
-4. Start the provider apps you use, open the HUD, and leave source selection on **Automatic** or choose a fixed provider in Settings.
+**Upgrading?** [Read the upgrade notes](docs/RELEASE_NOTES_v2.0.2.md#upgrade) before replacing the old app. If you enabled Claude monitoring in 1.8.x, turn it off in the old app first. Then quit the HUD.
 
-### First launch and preview limits
+1. Sign in to Codex on your Mac with the desktop app or Codex CLI. The HUD uses your existing session.
+2. Download the [Apple silicon ZIP](https://github.com/yaooop-tech/CodexUsageHUD/releases/download/v2.0.2/CodexUsageHUD-v2.0.2-macos-arm64.zip). The download includes the app. You don’t need Xcode to run it.
+3. Unzip the file if Safari hasn’t done so already. Drag **Codex Usage HUD.app** into **Applications** and open it there. On first launch, look at the right edge of your screen. The HUD runs without a Dock icon.
 
-The preview build is not notarized. The first-launch warning is expected; use the macOS **Open** or **Open Anyway** flow after verifying that the ZIP came from this repository's release page. The downloadable ZIP contains only the app and its required helper. It contains no author account, local history, credentials, logs, screenshots, or machine configuration.
+### First launch
 
-To remove the app, quit it and delete **Codex Usage HUD.app**. To also remove the local display cache and Claude status-line helper output, delete `~/Library/Application Support/Codex Usage HUD`.
+Confirm the file came from [this project’s release](https://github.com/yaooop-tech/CodexUsageHUD/releases/tag/v2.0.2). If macOS can’t verify the developer and you trust the download, try opening it once, then use **System Settings → Privacy & Security → Open Anyway** if available. Approve only this app. If macOS reports damage or malware, stop. [Apple’s guidance](https://support.apple.com/en-us/102445)
 
-## Privacy and safety
+<details>
+<summary>Verify the ZIP with SHA-256</summary>
 
-The HUD is local-first. It uses the signed-in user's existing local provider session only to request that user's usage information from the relevant provider. It does not operate an author-owned backend, analytics service, advertising SDK, automatic updater, or telemetry endpoint.
+Download the [checksum file](https://github.com/yaooop-tech/CodexUsageHUD/releases/download/v2.0.2/CodexUsageHUD-v2.0.2-macos-arm64.zip.sha256) and keep it next to the original ZIP in Downloads. In Terminal, run
 
-Provider support necessarily reads limited local state after the user chooses to use that provider. Read [PRIVACY.md](PRIVACY.md) for the exact boundary. Never post tokens, cookies, credentials, prompts, private logs, or personal screenshots in an issue.
+```bash
+cd ~/Downloads
+shasum -a 256 -c CodexUsageHUD-v2.0.2-macos-arm64.zip.sha256
+```
+
+Look for `OK`. If the checksum fails, discard the download. This checks the file against the published checksum. Apple notarization is a separate review.
+
+</details>
+
+## Reading the HUD
+
+**Drag to any screen edge.** The HUD sits above the Dock or below the menu bar when attached horizontally. Click the quota to see details. Pin the panel to keep it open or press Esc to collapse it.
+
+<p align="center">
+  <img src="Screenshots/v2.0.2/en-dark-dual-mixed-detail.png" width="352" alt="Task details with one running and two completed tasks, plus five-hour and weekly limits">
+  <img src="Screenshots/v2.0.2/en-light-weekly-detail.png" width="352" alt="Weekly-only account with a reset time, reset credits and no active tasks">
+</p>
+
+| What you see | What it means |
+| --- | --- |
+| **5h** and **Weekly** | Percentages show the remaining allowance. The times show when each limit resets. A weekly-only account gets one ring. |
+| Blue ring with a green check badge | Work continues. The badge counts finished tasks waiting for review. |
+| Green filled circle | All tasks have finished. The number counts unread completions. |
+| Question mark or exclamation mark | A task needs your input or has failed. |
+| Dotted ring | The last reading is out of date. Open details to check the last sync and retry. |
+| Reset arrow and count | Read-only balance of banked resets. Zero means none are available. A dash means the count is unknown. |
+
+<details>
+<summary>Compare the side views and task states</summary>
+
+<p align="center">
+  <img src="Screenshots/v2.0.2/en-dark-dual-mixed-right.png" width="58" alt="Running with two unread completions">
+  &nbsp; &nbsp;
+  <img src="Screenshots/v2.0.2/en-dark-dual-confirm-right.png" width="58" alt="Waiting for confirmation">
+  &nbsp; &nbsp;
+  <img src="Screenshots/v2.0.2/en-light-dual-completed-right.png" width="58" alt="Completed">
+  &nbsp; &nbsp;
+  <img src="Screenshots/v2.0.2/en-dark-stale-left.png" width="58" alt="Cached data with dotted rings">
+  &nbsp; &nbsp;
+  <img src="Screenshots/v2.0.2/en-light-weekly-right.png" width="58" alt="Weekly only">
+</p>
+
+From left to right, the examples show work in progress, a confirmation request, completion, cached data and a weekly-only account.
+
+</details>
+
+## Token usage
+
+Click **Token usage** in the details panel to see totals, daily averages, peak days and lifetime usage. Choose a range, drag to pan, pinch to zoom or use the arrow keys to inspect a day. The chart appears when Codex provides daily history.
+
+<p align="center">
+  <img src="Screenshots/v2.0.2/en-dark-dual-mixed-tokens.png" width="352" alt="Expanded seven-day token chart and four metrics below both quota windows">
+  <img src="Screenshots/v2.0.2/en-light-weekly-tokens.png" width="352" alt="Expanded weekly-only view with the same token trend in light mode">
+</p>
+
+All screenshots use demo data. Language and theme are independent of the quotas on your account.
+
+## Everyday use
+
+- **Refresh** with ⌘R while details are active. The default interval is two minutes.
+- **Customize** the theme, language, refresh interval and launch at login from the **…** menu. Launch at login is enabled by default.
+- **Quit** by right-clicking the compact HUD and choosing **Quit**. To uninstall, turn off launch at login, quit and remove the app from Applications.
+- **Missing data?** Check the local sign-in and the [supported CLI locations](docs/INSTALL.md#data-sources). Task status is inferred from local Codex events. Returning to the desktop app acknowledges unread results.
 
 ## Build from source
 
-```bash
-swift test
-./script/build_and_run.sh --no-run
-```
-
-The build produces `dist/Codex Usage HUD.app`. The build script is intended for local development and preview distribution. The preview app is not Developer ID signed or Apple notarized.
-
-## Known limits
-
-- The downloadable app is Apple Silicon only; Intel Mac users can build from source instead.
-- Usage APIs and local data formats are controlled by each provider and may change.
-- Provider availability depends on the corresponding app or CLI being installed and signed in on the user's Mac.
-- This project displays usage and task state. It does not purchase credits, reset limits, modify subscriptions, or make account changes.
-
-## Contributing and security
-
-Bug reports, feature ideas, documentation improvements, and small code changes are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and read [SECURITY.md](SECURITY.md) before reporting a vulnerability or attaching diagnostic material.
-
-During development, Codex was used to learn from CodexBar's public approach to discovering usage windows. Codex Usage HUD is independently implemented and is not a fork of or affiliated with CodexBar.
-
----
-
-# Codex Usage HUD（中文）
-
-Codex Usage HUD 是一个原生 macOS AI 编程用量监控工具。它把 Codex、Claude 和 Kimi 的额度窗口、重置时间、Token 历史和任务状态放在桌面边缘，让你不用离开当前编码流程。
-
-这是 [yaooop-tech](https://github.com/yaooop-tech) 的独立开源项目，与 OpenAI、Anthropic、Moonshot AI/Kimi 均无隶属、合作、背书或官方支持关系。
-
-> **体验版说明：** 当前可下载版本支持 macOS 14 或更高版本的 Apple Silicon Mac。App 使用临时签名但没有 Developer ID 签名和 Apple 公证，因此首次启动可能出现 macOS 安全提示。请按照 Release 页面说明使用“打开”或“仍要打开”。
-
-如果这个工具对你的工作流有帮助，欢迎点一个 ⭐，帮助其他 Mac 开发者发现它。
-
-## 它能做什么
-
-- 显示 Codex 的五小时/周限额、重置信息，以及可用时的 Token 历史。
-- 短窗口不可用时自动切换到仅周限额模式。
-- 支持 Claude Code、Claude Desktop、Kimi Desktop 和 Kimi Code 的本地用量信息。
-- 自动跟随当前前台的受支持应用，也可以在设置中固定为 Codex、Claude 或 Kimi。
-- 聚合运行/思考中、完成未读、需要输入和错误等任务状态。
-- 即使另一项任务仍在运行，完成提醒也不会被覆盖。
-- 展开、收起或调整大小时，HUD 会保持吸附在选定的屏幕边缘。
-- 设置中可选自动或固定来源、中文/英文、跟随系统/浅色/深色界面、刷新频率和登录时启动。
-
-## 支持的来源
-
-| 来源 | HUD 可显示的信息 | 连接方式 |
-| --- | --- | --- |
-| Codex | 五小时/周限额、重置数据、Token 历史、任务活动 | 本地 Codex app-server，并在需要时使用本地 OAuth 回退 |
-| Claude Code / Claude Desktop | 五小时/周限额、状态栏会话信息、任务活动 | 用户主动启用状态栏缓存；OAuth 监控也需用户主动开启 |
-| Kimi Desktop / Kimi Code | 桌面端和编程额度窗口、可用时的月度信息、任务活动 | 使用已有的 Kimi Desktop 或 Kimi Code 本地登录状态 |
-
-自动模式会识别当前前台的 Codex、Claude Desktop 和 Kimi Desktop；你也可以在设置中手动固定来源。
-
-## 截图
-
-以下截图全部使用固定演示数据，不包含真实账号、任务、路径、凭据或个人用量。
-
-### 默认收起态
-
-| 五小时 + 周限额 | 仅周限额 |
-| :---: | :---: |
-| <img src="Screenshots/01-dual-default.png" width="128" alt="五小时与周限额收起态 HUD"> | <img src="Screenshots/02-weekly-only-default.png" width="128" alt="仅周限额收起态 HUD"> |
-
-### 展开态
-
-| 五小时 + 周限额 | 仅周限额 |
-| :---: | :---: |
-| <img src="Screenshots/03-dual-expanded.png" width="360" alt="五小时与周限额展开态 HUD"> | <img src="Screenshots/04-weekly-only-expanded.png" width="360" alt="仅周限额展开态 HUD"> |
-
-### 活动状态
-
-| 多任务运行中 | 待确认 | 单任务已完成 | 运行中 + 多任务已完成 | 错误 |
-| :---: | :---: | :---: | :---: | :---: |
-| <img src="Screenshots/05-multitask-running.png" width="136" height="760" alt="多任务运行中"> | <img src="Screenshots/06-needs-confirmation.png" width="136" height="760" alt="任务待确认"> | <img src="Screenshots/07-single-task-completed.png" width="136" height="760" alt="单任务已完成"> | <img src="Screenshots/08-running-with-completions.png" width="136" height="760" alt="运行中且多个任务已完成"> | <img src="Screenshots/09-five-hour-weekly-error.png" width="136" height="760" alt="错误"> |
-
-## 安装
-
-1. 打开 [最新 Release](https://github.com/yaooop-tech/CodexUsageHUD/releases/latest)，下载 Apple Silicon ZIP。
-2. 解压后，把 **Codex Usage HUD.app** 移到“应用程序”文件夹（可选）。
-3. 右键点按 App 并选择“打开”。如果 Gatekeeper 拦截，请在确认 Release 来源后，到“系统设置 → 隐私与安全性”选择“仍要打开”。
-4. 启动你使用的工具后打开 HUD；在设置中保持“自动”，或选择固定来源。
-
-### 首次启动与体验版限制
-
-当前体验版没有 Apple 公证。首次启动时出现安全提示是预期行为；请确认 ZIP 来自本仓库的 Release 页面后，使用 macOS 的“打开”或“仍要打开”流程。ZIP 内只包含 App 和必需的辅助程序，不包含作者账号、本机历史、凭据、日志、截图或机器配置。
-
-卸载时先退出 HUD，再删除 App。如果你也想清除本地显示缓存和 Claude 状态栏辅助输出，可删除 `~/Library/Application Support/Codex Usage HUD`。
-
-## 隐私与安全
-
-HUD 以本地运行为主。它仅使用用户自己已有的本地登录状态，向相应服务请求该用户自己的用量信息；没有作者自建后端、分析服务、广告 SDK、自动更新服务或遥测接口。
-
-各来源的用量功能必然需要在用户选择使用该来源后读取有限的本地状态。准确边界请见 [PRIVACY.md](PRIVACY.md)。请勿在 Issue 中提交令牌、Cookie、凭据、提示词、私密日志或个人截图。
-
-## 从源码构建
+Use a Mac with Swift 6 and a macOS SDK. Apple’s free Command Line Tools or Xcode are sufficient. A paid developer account is unnecessary for a local build. From the source directory, run
 
 ```bash
-swift test
 ./script/build_and_run.sh --no-run
+open -R "dist/Codex Usage HUD.app"
 ```
 
-构建产物位于 `dist/Codex Usage HUD.app`。本项目的构建脚本用于本地开发和体验版分发；当前体验版 App 尚未进行 Developer ID 签名或 Apple 公证。
+Finder selects the built app. Drag it to Applications and open it. See the [build and troubleshooting guide](docs/INSTALL.md) for a tagged checkout, command-line installation and tests.
 
-## 已知限制
+## Privacy and contributions
 
-- 下载版仅支持 Apple Silicon；Intel Mac 用户可自行从源码构建。
-- 用量接口和本地数据格式由各服务商控制，未来可能变更。
-- 各来源是否可用取决于用户的 Mac 上是否已安装并登录对应应用或 CLI。
-- 本项目只负责显示与提醒，不购买 credits、不重置额度、不修改订阅或账户。
+The HUD uses your local Codex session and reads recent task events. If the local service can’t supply quota data, it can request usage directly from ChatGPT with the existing session. There’s no project-operated backend or analytics. [Read the privacy details](PRIVACY.md).
 
-## 贡献与安全反馈
+[Report a problem](https://github.com/yaooop-tech/CodexUsageHUD/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release notes](docs/RELEASE_NOTES_v2.0.2.md)
 
-欢迎提交 Bug、功能建议、文档改进和小型代码改动。创建 Pull Request 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；报告安全问题或附加诊断材料前，请先阅读 [SECURITY.md](SECURITY.md)。
+An independent project by [yaooop-tech](https://github.com/yaooop-tech). OpenAI does not sponsor or endorse it. CodexBar’s public work on quota discovery informed the original research.

@@ -3,57 +3,21 @@ import SwiftUI
 
 enum UsageProvider: String, CaseIterable, Codable, Identifiable, Sendable {
     case codex
-    case claude
-    case kimi
 
     var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .codex: return "Codex"
-        case .claude: return "Claude"
-        case .kimi: return "Kimi"
-        }
-    }
+    var displayName: String { "Codex" }
 }
 
 enum UsageDataSource: String, Codable {
     case appServer
     case oauth
-    case statusLine
-    case kimiDesktop
-    case kimiCodeCLI
-    case kimiCombined
 
-    var displayName: String {
-        switch self {
-        case .appServer: return "App server"
-        case .oauth: return "OAuth"
-        case .statusLine: return "Status line"
-        case .kimiDesktop: return "Kimi desktop session"
-        case .kimiCodeCLI: return "Kimi Code CLI"
-        case .kimiCombined: return "Kimi desktop + CLI"
-        }
-    }
-}
-
-enum DisplaySourceMode: String, CaseIterable, Identifiable {
-    case automatic
-    case codex
-    case claude
-    case kimi
-
-    var id: String { rawValue }
+    var displayName: String { self == .appServer ? "App server" : "OAuth" }
 }
 
 enum FrontmostApplicationProvider {
     static func provider(for bundleIdentifier: String?) -> UsageProvider? {
-        switch bundleIdentifier {
-        case "com.openai.codex": return .codex
-        case "com.anthropic.claudefordesktop": return .claude
-        case "com.moonshot.kimichat": return .kimi
-        default: return nil
-        }
+        bundleIdentifier == "com.openai.codex" ? .codex : nil
     }
 }
 
@@ -62,10 +26,31 @@ struct AccountReadResponse: Decodable, Sendable {
     let requiresOpenaiAuth: Bool
 }
 
-struct AccountInfo: Decodable, Sendable {
+struct AccountInfo: Decodable, Equatable, Sendable {
     let type: String
     let email: String?
     let planType: String?
+    var workspaceName: String?
+    var workspaceID: String?
+    var userID: String?
+}
+
+extension AccountReadResponse {
+    private enum Key: String, CodingKey {
+        case account, requiresOpenaiAuth, workspaceRouting, userId
+    }
+
+    private struct Workspace: Decodable { let chatgptAccountId: String? }
+
+    // Older clients only return the nested account. Newer clients can
+    // distinguish multiple workspaces for the same email and plan.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: Key.self)
+        var info = try values.decodeIfPresent(AccountInfo.self, forKey: .account)
+        info?.workspaceID = try values.decodeIfPresent(Workspace.self, forKey: .workspaceRouting)?.chatgptAccountId
+        info?.userID = try values.decodeIfPresent(String.self, forKey: .userId)
+        self.init(account: info, requiresOpenaiAuth: try values.decode(Bool.self, forKey: .requiresOpenaiAuth))
+    }
 }
 
 struct AccountRateLimitsResponse: Decodable, Sendable {
@@ -85,6 +70,7 @@ struct RateLimitSnapshot: Decodable, Sendable {
     let secondary: RateLimitWindow?
     let credits: CreditsSnapshot?
     let individualLimit: SpendControlLimitSnapshot?
+    let spendControlReached: Bool?
     let planType: String?
     let rateLimitReachedType: String?
 }
@@ -127,7 +113,7 @@ struct AccountTokenUsageSummary: Decodable, Sendable {
     let longestStreakDays: Int64?
 }
 
-struct AccountTokenUsageDailyBucket: Decodable, Identifiable, Sendable {
+struct AccountTokenUsageDailyBucket: Decodable, Identifiable, Sendable, Equatable {
     var id: String { startDate }
     let startDate: String
     let tokens: Int64
@@ -140,12 +126,13 @@ struct UsageSnapshot {
     let rateLimit: RateLimitSnapshot?
     let resetCredits: Int64?
     let tokenUsage: AccountTokenUsageResponse?
-    let claudeSessionUsage: ClaudeSessionUsage?
     let source: UsageDataSource
     let sourceUpdatedAt: Date?
     let sourceError: String?
     let fetchedAt: Date
-    let supplementalWindows: [UsageDisplayWindow]
+    let tokenUpdatedAt: Date?
+    let resetUpdatedAt: Date?
+    let accountUpdatedAt: Date?
 
     init(
         provider: UsageProvider,
@@ -154,12 +141,13 @@ struct UsageSnapshot {
         rateLimit: RateLimitSnapshot?,
         resetCredits: Int64?,
         tokenUsage: AccountTokenUsageResponse?,
-        claudeSessionUsage: ClaudeSessionUsage?,
         source: UsageDataSource,
         sourceUpdatedAt: Date?,
         sourceError: String?,
         fetchedAt: Date,
-        supplementalWindows: [UsageDisplayWindow] = [])
+        tokenUpdatedAt: Date? = nil,
+        resetUpdatedAt: Date? = nil,
+        accountUpdatedAt: Date? = nil)
     {
         self.provider = provider
         self.account = account
@@ -167,12 +155,13 @@ struct UsageSnapshot {
         self.rateLimit = rateLimit
         self.resetCredits = resetCredits
         self.tokenUsage = tokenUsage
-        self.claudeSessionUsage = claudeSessionUsage
         self.source = source
         self.sourceUpdatedAt = sourceUpdatedAt
         self.sourceError = sourceError
         self.fetchedAt = fetchedAt
-        self.supplementalWindows = supplementalWindows
+        self.tokenUpdatedAt = tokenUpdatedAt ?? (tokenUsage == nil ? nil : sourceUpdatedAt)
+        self.resetUpdatedAt = resetUpdatedAt ?? (resetCredits == nil ? nil : sourceUpdatedAt)
+        self.accountUpdatedAt = accountUpdatedAt ?? (account == nil ? nil : sourceUpdatedAt)
     }
 
     var planLabel: String {
@@ -184,41 +173,15 @@ struct UsageSnapshot {
     }
 
     var primaryWindow: UsageWindow? {
-        if provider == .kimi {
-            return displayWindows.first(where: { $0.kind == .fiveHour })?.window
-        }
-        let positionalPrimary = UsageWindow(source: rateLimit?.primary)
-        guard provider == .codex else { return positionalPrimary }
-
-        return displayWindows.first(where: { $0.kind == .fiveHour })?.window
+        displayWindows.first { $0.kind == .fiveHour }?.window
     }
 
     var secondaryWindow: UsageWindow? {
-        if provider == .kimi {
-            return displayWindows.first(where: { $0.kind == .codeSevenDay })?.window
-                ?? displayWindows.first(where: { $0.kind == .monthly })?.window
-        }
-        let positionalSecondary = UsageWindow(source: rateLimit?.secondary)
-        guard provider == .codex else { return positionalSecondary }
-
-        return displayWindows.first(where: { $0.kind == .weekly })?.window
+        displayWindows.first { $0.kind == .weekly }?.window
     }
 
-    /// All available windows in their expanded-HUD order. Codex windows are
-    /// classified by duration so a weekly-only response is never mislabeled.
     var displayWindows: [UsageDisplayWindow] {
-        if provider == .kimi {
-            return supplementalWindows.sorted { $0.kind.sortOrder < $1.kind.sortOrder }
-        }
-
         let positional = [UsageWindow(source: rateLimit?.primary), UsageWindow(source: rateLimit?.secondary)]
-        if provider == .claude {
-            return [
-                positional[0].map { UsageDisplayWindow(kind: .fiveHour, window: $0) },
-                positional[1].map { UsageDisplayWindow(kind: .weekly, window: $0) },
-            ].compactMap { $0 }
-        }
-
         let knownKinds = positional.compactMap { window -> UsageWindowKind? in
             guard let window else { return nil }
             if window.isFiveHourWindow { return .fiveHour }
@@ -252,17 +215,7 @@ struct UsageSnapshot {
         return result.sorted { $0.kind.sortOrder < $1.kind.sortOrder }
     }
 
-    /// The compact HUD shows no more than two signals. Kimi prioritizes the
-    /// two coding windows and uses monthly quota to fill an absent second row.
-    var collapsedDisplayWindows: [UsageDisplayWindow] {
-        if provider != .kimi { return Array(displayWindows.prefix(2)) }
-        let coding = displayWindows.filter { $0.kind == .fiveHour || $0.kind == .codeSevenDay }
-        if coding.count >= 2 { return Array(coding.prefix(2)) }
-        if let monthly = displayWindows.first(where: { $0.kind == .monthly }) {
-            return coding + [monthly]
-        }
-        return coding
-    }
+    var collapsedDisplayWindows: [UsageDisplayWindow] { displayWindows }
 
     var individualRemainingPercent: Double? {
         rateLimit?.individualLimit.map { Double($0.remainingPercent) }
@@ -275,7 +228,9 @@ struct UsageSnapshot {
     }
 
     var isLimitReached: Bool {
-        rateLimit?.rateLimitReachedType != nil || tightestRemainingPercent == 0
+        rateLimit?.rateLimitReachedType != nil
+            || rateLimit?.spendControlReached == true
+            || tightestRemainingPercent == 0
     }
 
     var severity: UsageSeverity {
@@ -301,10 +256,18 @@ struct UsageSnapshot {
         return "\(UsagePercentFormatter.string(remaining))% left"
     }
 
-    var isSourceStale: Bool {
-        guard let sourceUpdatedAt else { return true }
-        return Date().timeIntervalSince(sourceUpdatedAt) > 600
+    // A stale token chart does not invalidate a fresh quota or vice versa.
+    var isSourceStale: Bool { quotaIsStale() }
+
+    func quotaIsStale(now: Date = .now, interval: TimeInterval = 120) -> Bool {
+        guard let updated = sourceUpdatedAt else { return true }
+        return updated < fetchedAt || now.timeIntervalSince(updated) > max(600, interval + 30)
+            || displayWindows.contains { ($0.window.resetsAt ?? .distantFuture) <= now }
     }
+
+    var tokenIsCached: Bool { tokenUsage != nil && tokenUpdatedAt != fetchedAt }
+    var resetIsCached: Bool { resetCredits != nil && resetUpdatedAt != fetchedAt }
+    var accountIsCached: Bool { account != nil && accountUpdatedAt != fetchedAt }
 
     func preservingData(sourceError: String, fetchedAt: Date = Date()) -> UsageSnapshot {
         UsageSnapshot(
@@ -314,24 +277,17 @@ struct UsageSnapshot {
             rateLimit: rateLimit,
             resetCredits: resetCredits,
             tokenUsage: tokenUsage,
-            claudeSessionUsage: claudeSessionUsage,
             source: source,
             sourceUpdatedAt: sourceUpdatedAt,
             sourceError: sourceError,
             fetchedAt: fetchedAt,
-            supplementalWindows: supplementalWindows
+            tokenUpdatedAt: tokenUpdatedAt, resetUpdatedAt: resetUpdatedAt,
+            accountUpdatedAt: accountUpdatedAt
         )
     }
 }
 
-struct ClaudeSessionUsage {
-    let inputTokens: Int64?
-    let outputTokens: Int64?
-    let contextRemainingPercent: Int?
-    let claudeVersion: String?
-}
-
-struct UsageWindow: Sendable {
+struct UsageWindow: Sendable, Equatable {
     let usedPercent: Double
     let remainingPercent: Double
     let durationMinutes: Int64?
@@ -373,16 +329,8 @@ struct UsageWindow: Sendable {
 enum UsageWindowKind: String, Codable, CaseIterable, Sendable {
     case fiveHour
     case weekly
-    case codeSevenDay
-    case monthly
 
-    var sortOrder: Int {
-        switch self {
-        case .fiveHour: return 0
-        case .weekly, .codeSevenDay: return 1
-        case .monthly: return 2
-        }
-    }
+    var sortOrder: Int { self == .fiveHour ? 0 : 1 }
 }
 
 struct UsageDisplayWindow: Identifiable, Sendable {

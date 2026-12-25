@@ -51,8 +51,10 @@ enum OAuthJSON {
     }
 
     static func double(_ object: [String: Any], keys: [String]) -> Double? {
-        if let number = value(object, keys: keys) as? NSNumber { return number.doubleValue }
-        if let string = value(object, keys: keys) as? String { return Double(string) }
+        let raw = value(object, keys: keys)
+        if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+           number.doubleValue.isFinite { return number.doubleValue }
+        if let string = raw as? String, let number = Double(string), number.isFinite { return number }
         return nil
     }
 
@@ -61,9 +63,11 @@ enum OAuthJSON {
     }
 
     static func epoch(_ value: Any?) -> Int64? {
-        if let number = value as? NSNumber { return number.int64Value }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return Int64(exactly: number.doubleValue.rounded(.towardZero))
+        }
         if let string = value as? String {
-            if let number = Double(string) { return Int64(number) }
+            if let number = Double(string) { return Int64(exactly: number.rounded(.towardZero)) }
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             if let date = formatter.date(from: string) { return Int64(date.timeIntervalSince1970) }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum AgentActivityState: String, Sendable {
@@ -61,8 +62,37 @@ struct AgentTaskActivity: Sendable, Equatable, Identifiable {
     let taskID: String
     let state: AgentActivitySourceState
     let updatedAt: Date
+    /// A root Codex thread is the local proxy for one task window. Subagents
+    /// inherit their parent's group so completion is emitted only once all of
+    /// the work in that window has finished.
+    let completionGroupID: String
+    let isSubagent: Bool
 
     var id: String { "\(provider.rawValue):\(taskID)" }
+
+    /// Progress events advance the last-seen time without changing what the
+    /// HUD displays. Error and completion dates still identify distinct events.
+    func matchesDisplayedActivity(_ other: Self) -> Bool {
+        guard state == .thinking || state == .attention else { return self == other }
+        return state == other.state && taskID == other.taskID
+            && completionGroupID == other.completionGroupID && isSubagent == other.isSubagent
+    }
+
+    init(
+        provider: UsageProvider,
+        taskID: String,
+        state: AgentActivitySourceState,
+        updatedAt: Date,
+        completionGroupID: String? = nil,
+        isSubagent: Bool = false
+    ) {
+        self.provider = provider
+        self.taskID = taskID
+        self.state = state
+        self.updatedAt = updatedAt
+        self.completionGroupID = completionGroupID ?? taskID
+        self.isSubagent = isSubagent
+    }
 }
 
 struct CompletionEventID: Sendable, Hashable {
@@ -103,29 +133,22 @@ struct ProviderActivitySummary: Sendable, Equatable, Identifiable {
 struct AgentActivitySummary: Sendable, Equatable {
     let providerSummaries: [UsageProvider: ProviderActivitySummary]
 
-    static let empty = AgentActivitySummary(providerSummaries: Dictionary(
-        uniqueKeysWithValues: UsageProvider.allCases.map { provider in
-            (provider, ProviderActivitySummary(
-                provider: provider,
-                thinkingCount: 0,
-                attentionCount: 0,
-                errorCount: 0,
-                unreadCompletionCount: 0))
-        }))
+    static let empty = AgentActivitySummary(providerSummaries: [
+        .codex: ProviderActivitySummary(
+            provider: .codex, thinkingCount: 0, attentionCount: 0,
+            errorCount: 0, unreadCompletionCount: 0),
+    ])
 
-    var thinkingCount: Int { providerSummaries.values.reduce(0) { $0 + $1.thinkingCount } }
-    var attentionCount: Int { providerSummaries.values.reduce(0) { $0 + $1.attentionCount } }
-    var errorCount: Int { providerSummaries.values.reduce(0) { $0 + $1.errorCount } }
-    var activeTaskCount: Int { thinkingCount + attentionCount + errorCount }
-    var unreadCompletionCount: Int { providerSummaries.values.reduce(0) { $0 + $1.unreadCompletionCount } }
-    var shouldShowCompletionBadge: Bool {
-        unreadCompletionCount > 0 && (activeTaskCount > 0 || unreadCompletionCount > 1)
-    }
+    private var codex: ProviderActivitySummary? { providerSummaries[.codex] }
+    var thinkingCount: Int { codex?.thinkingCount ?? 0 }
+    var attentionCount: Int { codex?.attentionCount ?? 0 }
+    var errorCount: Int { codex?.errorCount ?? 0 }
+    var activeTaskCount: Int { codex?.activeTaskCount ?? 0 }
+    var unreadCompletionCount: Int { codex?.unreadCompletionCount ?? 0 }
+    var shouldShowCompletionBadge: Bool { unreadCompletionCount > 0 && activeTaskCount > 0 }
     var activeProviderSummaries: [ProviderActivitySummary] {
-        UsageProvider.allCases.compactMap { provider in
-            guard let summary = providerSummaries[provider], summary.hasActivity else { return nil }
-            return summary
-        }
+        guard let codex, codex.hasActivity else { return [] }
+        return [codex]
     }
     var hasActivity: Bool { activeTaskCount + unreadCompletionCount > 0 }
     var primaryState: AgentActivityState {
@@ -137,13 +160,7 @@ struct AgentActivitySummary: Sendable, Equatable {
     }
 
     func description(language: AppLanguage) -> String {
-        let aggregate = ProviderActivitySummary(
-            provider: .codex,
-            thinkingCount: thinkingCount,
-            attentionCount: attentionCount,
-            errorCount: errorCount,
-            unreadCompletionCount: unreadCompletionCount)
-        let value = aggregate.description(language: language)
+        let value = codex?.description(language: language) ?? ""
         switch language {
         case .english: return value.isEmpty ? "No agent activity" : value
         case .chinese: return value.isEmpty ? "没有任务活动" : value
@@ -151,130 +168,357 @@ struct AgentActivitySummary: Sendable, Equatable {
     }
 }
 
+enum TaskCompletionAlert {
+    /// One poll may discover more than one completed task window. Play one
+    /// system alert for that poll rather than one sound per child task.
+    static func shouldPlay(previous: AgentActivitySummary, current: AgentActivitySummary) -> Bool {
+        current.unreadCompletionCount > previous.unreadCompletionCount
+    }
+}
+
 struct AgentActivityReducer: Sendable {
-    private let startedAt: Date
-    private var currentTasks: [UsageProvider: [String: AgentTaskActivity]] = [:]
-    private var unreadCompletions = Set<CompletionEventID>()
-    private var acknowledgedThrough: [UsageProvider: Date] = [:]
+    private var acknowledgedThrough: Date
+    private var currentTasks: [String: AgentTaskActivity] = [:]
+    // A turn is identified by its root completion. Its notification may
+    // become eligible later, when the last child finishes.
+    private var unreadCompletions: [CompletionEventID: Date] = [:]
 
     init(startedAt: Date) {
-        self.startedAt = startedAt
-        for provider in UsageProvider.allCases {
-            acknowledgedThrough[provider] = startedAt
-        }
+        acknowledgedThrough = startedAt
     }
 
     mutating func apply(_ activities: [UsageProvider: [AgentTaskActivity]]) -> AgentActivitySummary {
-        for provider in UsageProvider.allCases {
-            let tasks = activities[provider] ?? []
-            let previousTasks = currentTasks[provider] ?? [:]
-            currentTasks[provider] = Dictionary(tasks.map { ($0.taskID, $0) }, uniquingKeysWith: { _, latest in latest })
-
-            let cutoff = acknowledgedThrough[provider] ?? startedAt
-            for task in tasks where task.state == .completed && task.updatedAt > cutoff {
-                let previous = previousTasks[task.taskID]
-                let isNewCompletion = previous == nil
-                    || previous?.state != .completed
-                    || (provider != .kimi && task.updatedAt > (previous?.updatedAt ?? .distantPast))
-                guard isNewCompletion else { continue }
-                unreadCompletions.insert(CompletionEventID(
-                    provider: provider,
-                    taskID: task.taskID,
-                    completedAt: task.updatedAt))
-            }
+        let tasks = activities[.codex] ?? []
+        currentTasks.removeAll(keepingCapacity: true)
+        for task in tasks { currentTasks[task.taskID] = task }
+        for (id, finishedAt) in completedCodexWindowEvents(tasks) where finishedAt > acknowledgedThrough {
+            unreadCompletions[id] = max(unreadCompletions[id] ?? finishedAt, finishedAt)
         }
         return makeSummary()
     }
 
-    mutating func acknowledge(provider: UsageProvider, at date: Date) -> AgentActivitySummary {
-        acknowledgedThrough[provider] = max(acknowledgedThrough[provider] ?? startedAt, date)
-        unreadCompletions = unreadCompletions.filter { event in
-            event.provider != provider || event.completedAt > date
-        }
+    mutating func acknowledge(provider _: UsageProvider, at date: Date) -> AgentActivitySummary {
+        acknowledgedThrough = max(acknowledgedThrough, date)
+        unreadCompletions = unreadCompletions.filter { $0.value > acknowledgedThrough }
         return makeSummary()
     }
 
     private func makeSummary() -> AgentActivitySummary {
-        let summaries = UsageProvider.allCases.map { provider in
-            let tasks = currentTasks[provider]?.values ?? Dictionary<String, AgentTaskActivity>().values
-            let acknowledgementDate = acknowledgedThrough[provider] ?? startedAt
-            return (provider, ProviderActivitySummary(
-                provider: provider,
-                thinkingCount: tasks.filter { $0.state == .thinking }.count,
-                attentionCount: tasks.filter { $0.state == .attention }.count,
-                errorCount: tasks.filter { $0.state == .error && $0.updatedAt > acknowledgementDate }.count,
-                unreadCompletionCount: unreadCompletions.filter { $0.provider == provider }.count))
+        var running = 0
+        var attention = 0
+        var errors = 0
+        for task in currentTasks.values {
+            switch task.state {
+            case .thinking: running += 1
+            case .attention: attention += 1
+            case .error where task.updatedAt > acknowledgedThrough: errors += 1
+            default: break
+            }
         }
-        return AgentActivitySummary(providerSummaries: Dictionary(uniqueKeysWithValues: summaries))
+        return AgentActivitySummary(providerSummaries: [
+            .codex: ProviderActivitySummary(
+                provider: .codex, thinkingCount: running, attentionCount: attention,
+                errorCount: errors, unreadCompletionCount: unreadCompletions.count),
+        ])
+    }
+
+    private func completedCodexWindowEvents(_ tasks: [AgentTaskActivity]) -> [(CompletionEventID, Date)] {
+        guard tasks.contains(where: { $0.state == .completed && $0.updatedAt > acknowledgedThrough }) else {
+            return []
+        }
+        return Dictionary(grouping: tasks, by: \.completionGroupID).compactMap { groupID, groupTasks in
+            // A completed child is deliberately not a notification. The root
+            // task must complete, and no task in the same Codex window may be
+            // running, waiting for input, or errored.
+            guard groupTasks.allSatisfy({ $0.state == .completed }),
+                  let rootDate = groupTasks.lazy.filter({ !$0.isSubagent }).map(\.updatedAt).max(),
+                  let latestDate = groupTasks.lazy.map(\.updatedAt).max() else {
+                return nil
+            }
+            let id = CompletionEventID(
+                provider: .codex,
+                taskID: "window:\(groupID)",
+                completedAt: rootDate)
+            return (id, latestDate)
+        }
     }
 }
 
-enum AgentActivityReader {
-    static func readAll(startedAt: Date, now: Date = Date()) -> [UsageProvider: [AgentTaskActivity]] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
-            .codex: CodexActivityReader.read(
-                sessionsRoot: home.appendingPathComponent(".codex/sessions", isDirectory: true),
-                startedAt: startedAt,
-                now: now),
-            .claude: ClaudeActivityReader.read(
-                activityDirectory: ClaudeBridgePaths.activityDirectory,
-                legacyActivityURL: ClaudeBridgePaths.activityCache,
-                startedAt: startedAt,
-                now: now),
-            .kimi: KimiActivityReader.read(
-                statusURL: home.appendingPathComponent("Library/Application Support/kimi-desktop/kimi-agent/conversation-statuses.json"),
-                errorURL: home.appendingPathComponent("Library/Application Support/kimi-desktop/kimi-agent/conversation-errors.json"),
-                startedAt: startedAt,
-                now: now),
-        ]
+actor AgentActivityReader {
+    struct Snapshot: Sendable {
+        let readings: [UsageProvider: [AgentTaskActivity]]
+        let monitoredURLs: [URL: UsageProvider]?
     }
 
-    static func monitoredURLs(now: Date = Date()) -> [URL] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let codexRoot = home.appendingPathComponent(".codex/sessions", isDirectory: true)
-        let kimiRoot = home.appendingPathComponent(
-            "Library/Application Support/kimi-desktop/kimi-agent",
-            isDirectory: true)
-        let kimiStatus = kimiRoot.appendingPathComponent("conversation-statuses.json")
-        let kimiErrors = kimiRoot.appendingPathComponent("conversation-errors.json")
-        return Array(Set(
-            CodexActivityReader.monitorURLs(root: codexRoot, now: now)
-                + ClaudeActivityReader.monitorURLs(
-                    activityDirectory: ClaudeBridgePaths.activityDirectory,
-                    legacyActivityURL: ClaudeBridgePaths.activityCache)
-                + [kimiRoot, kimiStatus, kimiErrors]
-        )).filter { FileManager.default.fileExists(atPath: $0.path) }
+    private var codex = CodexActivityReader.Index()
+    private var readings: [AgentTaskActivity]?
+    private let codexRoot: URL
+
+    static var codexSessionsRoot: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/sessions", isDirectory: true)
+    }
+
+    init(codexRoot: URL = AgentActivityReader.codexSessionsRoot) {
+        self.codexRoot = codexRoot
+    }
+
+    func scan(startedAt: Date, changes: ActivityChanges, now: Date = Date()) -> Snapshot {
+        let needsInventory = readings == nil || changes.requiresInventory
+        let checkAll = needsInventory || changes.periodicCheck
+        let previousFiles = codex.monitoredFiles
+        if checkAll || !changes.codexFiles.isEmpty {
+            readings = codex.read(
+                sessionsRoot: codexRoot,
+                changedFiles: checkAll ? nil : changes.codexFiles,
+                startedAt: startedAt,
+                now: now,
+                reuseInventory: changes.periodicCheck && !needsInventory
+                    && changes.codexFiles.isSubset(of: previousFiles))
+        }
+        let current: [UsageProvider: [AgentTaskActivity]] = [.codex: readings ?? []]
+        guard checkAll || codex.monitoredFiles != previousFiles else {
+            return Snapshot(readings: current, monitoredURLs: nil)
+        }
+        // A replacement at the same path still needs a new vnode subscription.
+        var urls = Dictionary(uniqueKeysWithValues: codex.monitoredFiles.map { ($0, UsageProvider.codex) })
+        for url in CodexActivityReader.monitorDirectories(root: codexRoot, now: now) {
+            urls[url] = .codex
+        }
+        return Snapshot(readings: current, monitoredURLs: urls)
+    }
+}
+
+private struct ActivityFileVersion: Equatable, Sendable {
+    let inode: UInt64
+    let size: UInt64
+    let modified: Date
+    let isDirectory: Bool
+
+    init?(_ path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        let kind = info.st_mode & S_IFMT
+        guard kind == S_IFDIR || kind == S_IFREG else { return nil }
+        inode = info.st_ino
+        size = UInt64(info.st_size)
+        modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
+            + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+        isDirectory = kind == S_IFDIR
     }
 }
 
 enum CodexActivityReader {
-    static func read(sessionsRoot: URL, startedAt: Date, now: Date) -> [AgentTaskActivity] {
-        recentRollouts(root: sessionsRoot, now: now).compactMap { url in
-            guard let data = FileTailReader.read(url: url),
-                  let reading = classify(data: data),
-                  isRelevant(reading, startedAt: startedAt, now: now) else { return nil }
-            return AgentTaskActivity(
-                provider: .codex,
-                taskID: url.standardizedFileURL.path,
-                state: reading.state,
-                updatedAt: reading.updatedAt)
+    // Reserve at least half the normal 256-descriptor macOS launch budget
+    // for the rest of the app and system services.
+    private static let watchLimit = 128
+
+    private struct SessionMetadata: Sendable, Equatable {
+        let completionGroupID: String?
+        let isSubagent: Bool
+
+        static let empty = SessionMetadata(completionGroupID: nil, isSubagent: false)
+    }
+
+    /// The monitor owns one index. A full scan reconciles moved/deleted logs,
+    /// while a normal FSEvents batch only opens the logs that actually changed.
+    struct Index: Sendable {
+        private var rollouts: [String: Rollout] = [:]
+        // Only directories and files outside the live index need a separate
+        // version check to discover new, moved, or resumed sessions.
+        private var discovery: [String: ActivityFileVersion] = [:]
+        private(set) var monitoredFiles = Set<URL>()
+
+        mutating func read(
+            sessionsRoot: URL,
+            changedFiles: Set<URL>? = nil,
+            startedAt: Date,
+            now: Date,
+            reuseInventory: Bool = false
+        ) -> [AgentTaskActivity] {
+            let paths: Set<String>
+            var refreshWatches = false
+            if let changedFiles {
+                paths = Set(changedFiles.map(\.standardizedFileURL.path))
+            } else if reuseInventory, discovery[sessionsRoot.path] != nil,
+                      discovery.allSatisfy({ !Task.isCancelled && ActivityFileVersion($0.key) == $0.value }) {
+                // Still verify every indexed file on the 60-second fallback.
+                // Avoid recursively enumerating an unchanged directory tree.
+                paths = Set(rollouts.keys)
+            } else {
+                guard !Task.isCancelled else { return [] }
+                paths = recentRollouts(root: sessionsRoot, now: now, discovery: &discovery)
+                guard !Task.isCancelled else { return [] }
+                rollouts = rollouts.filter { paths.contains($0.key) }
+                refreshWatches = true
+            }
+            let oldestRelevant = min(startedAt, now.addingTimeInterval(-3600))
+            for path in paths {
+                guard !Task.isCancelled else { return [] }
+                let previous = rollouts[path]
+                let version = ActivityFileVersion(path)
+                // Most fallback checks and duplicate notifications stop here,
+                // before building file URLs or writing to the rollout index.
+                if let version, let previous, previous.fileID == version.inode,
+                   previous.size == version.size, previous.modified == version.modified { continue }
+                let url = URL(fileURLWithPath: path, isDirectory: false)
+                let next = version.flatMap {
+                    Rollout.updated(at: url, version: $0, previous: previous, oldestRelevant: oldestRelevant)
+                }
+                rollouts[path] = next
+                if previous?.modified != next?.modified,
+                   (next == nil || !monitoredFiles.contains(url)) { refreshWatches = true }
+            }
+            if refreshWatches {
+                let ordered = rollouts.sorted { $0.value.modified > $1.value.modified }
+                monitoredFiles = Set(ordered.prefix(watchLimit).map {
+                    URL(fileURLWithPath: $0.key, isDirectory: false)
+                })
+            }
+
+            return rollouts.compactMap { path, rollout in
+                guard let reading = rollout.interaction.reading,
+                      isRelevant(reading, startedAt: startedAt, now: now) else { return nil }
+                return AgentTaskActivity(
+                    provider: .codex,
+                    taskID: path,
+                    state: reading.state,
+                    updatedAt: reading.updatedAt,
+                    completionGroupID: rollout.metadata.completionGroupID,
+                    isSubagent: rollout.metadata.isSubagent)
+            }
         }
     }
 
+    private struct Rollout: Sendable {
+        let fileID: UInt64
+        var size: UInt64 = 0
+        var modified = Date.distantPast
+        var offset: UInt64 = 0
+        var metadata = SessionMetadata.empty
+        var interaction = Interaction()
+
+        static func updated(
+            at url: URL, version: ActivityFileVersion, previous: Rollout?, oldestRelevant: Date
+        ) -> Rollout? {
+            guard !version.isDirectory else { return nil }
+            let (fileID, size, modified) = (version.inode, version.size, version.modified)
+            var next = Rollout(fileID: fileID)
+            if let previous, fileID == previous.fileID, size > previous.size { next = previous }
+            // Only watch older conversations for a future append. Do not
+            // read their historical contents just to register a vnode.
+            if previous == nil, modified < oldestRelevant {
+                next.size = size
+                next.offset = size
+                next.modified = modified
+                return next
+            }
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return previous }
+            defer { try? handle.close() }
+            do {
+                if next.metadata == .empty {
+                    let header = try handle.read(upToCount: 256 * 1024) ?? Data()
+                    let meta = sessionMetadata(data: header)
+                    next.metadata = SessionMetadata(
+                        completionGroupID: meta.completionGroupID,
+                        isSubagent: meta.isSubagent)
+                }
+
+                // Bound I/O even when a tool writes a multi-megabyte result.
+                // Keep the last valid state through oversized or partial records.
+                let limit: UInt64 = 96 * 1024
+                let budget = next.offset == 0 ? limit : 2 * limit
+                let start = size - next.offset > budget ? size - limit : next.offset
+                if next.offset > 0, start > next.offset {
+                    // A resumed conversation can append task_started and a
+                    // large attachment together. Don't skip the turn boundary.
+                    try handle.seek(toOffset: next.offset)
+                    let prefix = try handle.read(upToCount: Int(limit)) ?? Data()
+                    _ = next.interaction.consume(prefix)
+                }
+                try handle.seek(toOffset: start)
+                let chunk = try handle.read(upToCount: Int(size - start)) ?? Data()
+                guard chunk.count == Int(size - start) else { return previous }
+                next.offset = start + next.interaction.consume(chunk)
+                if next.interaction.reading == nil, start > 0 {
+                    // On cold start the last 96 KiB can lie entirely inside
+                    // one tool response. Try one larger, still bounded window.
+                    let fallback = size > 1024 * 1024 ? size - 1024 * 1024 : 0
+                    try handle.seek(toOffset: fallback)
+                    let data = try handle.read(upToCount: Int(size - fallback)) ?? Data()
+                    next.offset = fallback + next.interaction.consume(data)
+                }
+                next.size = size
+                next.modified = modified
+                return next
+            } catch {
+                return previous
+            }
+        }
+    }
+
+    static func read(sessionsRoot: URL, startedAt: Date, now: Date) -> [AgentTaskActivity] {
+        var index = Index()
+        return index.read(sessionsRoot: sessionsRoot, startedAt: startedAt, now: now)
+    }
+
+    static func sessionMetadata(data: Data) -> (completionGroupID: String?, isSubagent: Bool) {
+        guard let line = data.split(separator: 0x0A, maxSplits: 1, omittingEmptySubsequences: false).first,
+              let root = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+              root["type"] as? String == "session_meta",
+              let payload = root["payload"] as? [String: Any] else {
+            return (nil, false)
+        }
+
+        let subagent = (payload["source"] as? [String: Any])?["subagent"]
+        let spawn = (subagent as? [String: Any])?["thread_spawn"] as? [String: Any]
+        let parentThreadID = nonEmptyString(payload["parent_thread_id"])
+            ?? nonEmptyString(spawn?["parent_thread_id"])
+        let sessionID = nonEmptyString(payload["session_id"])
+        let threadID = nonEmptyString(payload["thread_id"]) ?? nonEmptyString(payload["id"])
+        let threadSource = (payload["thread_source"] as? String)?.lowercased()
+        let isSubagent = threadSource == "subagent"
+            || subagent != nil
+            || (parentThreadID != nil && threadSource != "user")
+        // Current rollouts give children their own id and the root's session_id.
+        // Older logs may only identify the immediate parent.
+        let sharedSession = isSubagent && threadID != nil && threadID != sessionID ? sessionID : nil
+        let ownID = threadID ?? sessionID
+        return (isSubagent ? sharedSession ?? parentThreadID ?? ownID : ownID, isSubagent)
+    }
+
     static func classify(data: Data) -> AgentActivityReading? {
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var interaction = Interaction()
+        _ = interaction.consume(data)
+        return interaction.reading
+    }
+
+    private struct Interaction: Sendable {
         var interactionState: AgentInteractionState = .idle
         var updatedAt: Date?
         var isPlanTurn = false
         var awaitsPlanApproval = false
         var pendingInteractionCallIDs = Set<String>()
 
-        for line in text.split(separator: "\n") {
-            guard let lineData = line.data(using: .utf8),
-                  let root = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let timestamp = date(root["timestamp"]) else { continue }
+        var reading: AgentActivityReading? {
+            guard let updatedAt else { return nil }
+            return AgentActivityReading(provider: .codex, state: interactionState.sourceState, updatedAt: updatedAt)
+        }
 
+        mutating func consume(_ data: Data) -> UInt64 {
+            for line in data.split(separator: 0x0A) {
+                guard let root = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                    // Replay a partially written final line on the next append.
+                    if line.endIndex == data.endIndex { return UInt64(line.startIndex - data.startIndex) }
+                    continue
+                }
+                guard let timestamp = date(root["timestamp"]) else { continue }
+                apply(root, timestamp: timestamp)
+            }
+            return UInt64(data.count)
+        }
+
+        private mutating func apply(_ root: [String: Any], timestamp: Date) {
             let envelopeType = root["type"] as? String
             let payload = root["payload"] as? [String: Any] ?? [:]
             if envelopeType == "event_msg", let event = payload["type"] as? String {
@@ -285,6 +529,10 @@ enum CodexActivityReader {
                     pendingInteractionCallIDs.removeAll()
                     interactionState = .running
                     updatedAt = timestamp
+                case "token_count" where interactionState == .completed ||
+                    (interactionState == .idle && updatedAt != nil):
+                    // Usage bookkeeping can arrive after the terminal event.
+                    break
                 case "agent_reasoning", "agent_message", "token_count",
                      "patch_apply_begin", "web_search_begin", "mcp_tool_call_begin":
                     interactionState = pendingInteractionCallIDs.isEmpty && !awaitsPlanApproval
@@ -301,6 +549,8 @@ enum CodexActivityReader {
                     }
                     updatedAt = timestamp
                 case "turn_aborted", "task_cancelled", "task_canceled":
+                    pendingInteractionCallIDs.removeAll()
+                    awaitsPlanApproval = false
                     interactionState = .idle
                     updatedAt = timestamp
                 default:
@@ -345,9 +595,6 @@ enum CodexActivityReader {
                 }
             }
         }
-
-        guard let updatedAt else { return nil }
-        return AgentActivityReading(provider: .codex, state: interactionState.sourceState, updatedAt: updatedAt)
     }
 
     private static func isUserInteractionTool(_ name: String) -> Bool {
@@ -373,22 +620,47 @@ enum CodexActivityReader {
     }
 
     static func monitorURLs(root: URL, now: Date) -> [URL] {
-        [root] + recentDayFolders(root: root, now: now)
-            + recentRollouts(root: root, now: now)
+        var versions: [String: ActivityFileVersion] = [:]
+        let files = recentRollouts(root: root, now: now, discovery: &versions)
+        return monitorDirectories(root: root, now: now) + files.map { URL(fileURLWithPath: $0, isDirectory: false) }
     }
 
-    private static func recentRollouts(root: URL, now: Date) -> [URL] {
-        recentDayFolders(root: root, now: now)
-            .flatMap { folder in
-                (try? FileManager.default.contentsOfDirectory(
-                    at: folder,
-                    includingPropertiesForKeys: [.contentModificationDateKey],
-                    options: [.skipsHiddenFiles])) ?? []
+    static func monitorDirectories(root: URL, now: Date) -> [URL] {
+        [root] + recentDayFolders(root: root, now: now)
+    }
+
+    private static func recentRollouts(
+        root: URL, now: Date, discovery: inout [String: ActivityFileVersion]
+    ) -> Set<String> {
+        discovery = [:]
+        guard let rootVersion = ActivityFileVersion(root.path),
+              let enumerator = FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: [],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+        discovery[root.path] = rootVersion
+        var files: [(path: String, version: ActivityFileVersion)] = []
+        while let url = enumerator.nextObject() as? URL {
+            guard !Task.isCancelled else { return [] }
+            let path = url.standardizedFileURL.path
+            guard let version = ActivityFileVersion(path) else { continue }
+            if version.isDirectory {
+                discovery[path] = version
+            } else if url.pathExtension == "jsonl" {
+                files.append((path, version))
             }
-            .filter { $0.pathExtension == "jsonl" }
-            .sorted { modificationDate($0) > modificationDate($1) }
-            .prefix(16)
-            .map { $0 }
+        }
+
+        // Conversation folders are dated by creation, not by the latest turn.
+        let cutoff = now.addingTimeInterval(-3600)
+        var paths = Set<String>()
+        for file in files.sorted(by: { $0.version.modified > $1.version.modified }) {
+            if paths.count < watchLimit || file.version.modified >= cutoff {
+                paths.insert(file.path)
+            } else {
+                discovery[file.path] = file.version
+            }
+        }
+        return paths
     }
 
     private static func recentDayFolders(root: URL, now: Date) -> [URL] {
@@ -410,262 +682,14 @@ enum CodexActivityReader {
         return folders
     }
 
-    private static func modificationDate(_ url: URL) -> Date {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-    }
-
     private static func date(_ value: Any?) -> Date? {
         guard let string = value as? String else { return nil }
         return parseActivityDate(string)
     }
-}
 
-enum ClaudeActivityReader {
-    static func read(
-        activityDirectory: URL,
-        legacyActivityURL: URL,
-        startedAt: Date,
-        now: Date
-    ) -> [AgentTaskActivity] {
-        var descriptors = recentDescriptors(in: activityDirectory)
-        if let legacy = descriptor(at: legacyActivityURL) {
-            descriptors.append(legacy)
-        }
-
-        let unique = Dictionary(descriptors.map { ($0.taskID, $0) }, uniquingKeysWith: { first, _ in first })
-        return unique.values.compactMap { descriptor in
-            guard let transcript = FileTailReader.read(url: descriptor.transcriptURL),
-                  let reading = classifyTranscript(data: transcript),
-                  isRelevant(reading, startedAt: startedAt, now: now) else { return nil }
-            return AgentTaskActivity(
-                provider: .claude,
-                taskID: descriptor.taskID,
-                state: reading.state,
-                updatedAt: reading.updatedAt)
-        }
-    }
-
-    static func classifyTranscript(data: Data) -> AgentActivityReading? {
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
-        var state: AgentActivitySourceState = .idle
-        var updatedAt: Date?
-
-        for line in text.split(separator: "\n") {
-            guard let lineData = line.data(using: .utf8),
-                  let root = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let timestamp = parseActivityDate(root["timestamp"] as? String ?? "") else { continue }
-            let type = root["type"] as? String ?? ""
-
-            if root["error"] != nil || root["isApiErrorMessage"] as? Bool == true {
-                state = .error
-                updatedAt = timestamp
-                continue
-            }
-
-            switch type {
-            case "user", "progress", "queue-operation":
-                state = .thinking
-                updatedAt = timestamp
-            case "assistant":
-                let message = root["message"] as? [String: Any] ?? [:]
-                let content = message["content"] as? [[String: Any]] ?? []
-                let toolNames = content.compactMap { item -> String? in
-                    guard item["type"] as? String == "tool_use" else { return nil }
-                    return (item["name"] as? String)?.lowercased()
-                }
-                if toolNames.contains(where: { $0.contains("askuserquestion") || $0.contains("request_user_input") }) {
-                    state = .attention
-                } else if !toolNames.isEmpty || message["stop_reason"] == nil {
-                    state = .thinking
-                } else {
-                    state = .completed
-                }
-                updatedAt = timestamp
-            case "system":
-                if root["subtype"] as? String == "stop_hook_summary" {
-                    state = .completed
-                    updatedAt = timestamp
-                }
-            default:
-                break
-            }
-        }
-
-        guard let updatedAt else { return nil }
-        return AgentActivityReading(provider: .claude, state: state, updatedAt: updatedAt)
-    }
-
-    static func monitorURLs(
-        activityDirectory: URL,
-        legacyActivityURL: URL
-    ) -> [URL] {
-        var descriptors = recentDescriptors(in: activityDirectory)
-        if let legacy = descriptor(at: legacyActivityURL) {
-            descriptors.append(legacy)
-        }
-        return [activityDirectory, legacyActivityURL]
-            + descriptors.flatMap { [$0.sourceURL, $0.transcriptURL] }
-    }
-
-    private struct Descriptor {
-        let taskID: String
-        let sourceURL: URL
-        let transcriptURL: URL
-    }
-
-    private static func recentDescriptors(in directory: URL) -> [Descriptor] {
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles])) ?? []
-        return urls
-            .filter { $0.pathExtension == "json" }
-            .sorted { modificationDate($0) > modificationDate($1) }
-            .prefix(16)
-            .compactMap { descriptor(at: $0) }
-    }
-
-    private static func descriptor(at url: URL) -> Descriptor? {
-        guard let data = try? Data(contentsOf: url),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let path = root["transcriptPath"] as? String else { return nil }
-        let taskID = (root["sessionID"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path
-        return Descriptor(
-            taskID: taskID,
-            sourceURL: url,
-            transcriptURL: URL(fileURLWithPath: path))
-    }
-
-    private static func isRelevant(_ reading: AgentActivityReading, startedAt: Date, now: Date) -> Bool {
-        switch reading.state {
-        case .thinking, .attention: return now.timeIntervalSince(reading.updatedAt) < 60 * 60
-        case .completed: return reading.updatedAt >= startedAt
-        case .error: return reading.updatedAt >= startedAt && now.timeIntervalSince(reading.updatedAt) < 30 * 60
-        case .idle: return false
-        }
-    }
-
-    private static func modificationDate(_ url: URL) -> Date {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-    }
-}
-
-enum KimiActivityReader {
-    static func read(statusURL: URL, errorURL: URL, startedAt: Date, now: Date) -> [AgentTaskActivity] {
-        let statusDate = modificationDate(statusURL)
-        let errorDate = modificationDate(errorURL)
-        let statuses = stringDictionary(statusURL)
-        let errors = errorDictionary(errorURL)
-
-        var activities: [String: AgentTaskActivity] = [:]
-        for (taskID, rawStatus) in statuses {
-            let state: AgentActivitySourceState?
-            switch rawStatus.lowercased() {
-            case "running": state = now.timeIntervalSince(statusDate) < 60 * 60 ? .thinking : nil
-            case "blocked": state = now.timeIntervalSince(statusDate) < 60 * 60 ? .attention : nil
-            case "completed": state = .completed
-            case "failed", "error": state = errorDate >= startedAt && now.timeIntervalSince(errorDate) < 30 * 60 ? .error : nil
-            default: state = nil
-            }
-            guard let state else { continue }
-            activities[taskID] = AgentTaskActivity(
-                provider: .kimi,
-                taskID: taskID,
-                state: state,
-                updatedAt: state == .error ? errorDate : statusDate)
-        }
-
-        if errorDate >= startedAt, now.timeIntervalSince(errorDate) < 30 * 60 {
-            for (taskID, messages) in errors where !messages.isEmpty && statuses[taskID] == nil {
-                activities[taskID] = AgentTaskActivity(
-                    provider: .kimi,
-                    taskID: taskID,
-                    state: .error,
-                    updatedAt: errorDate)
-            }
-        }
-        return Array(activities.values)
-    }
-
-    private static func stringDictionary(_ url: URL) -> [String: String] {
-        guard let data = try? Data(contentsOf: url) else { return [:] }
-        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
-    }
-
-    private static func errorDictionary(_ url: URL) -> [String: [String]] {
-        guard let data = try? Data(contentsOf: url) else { return [:] }
-        return (try? JSONDecoder().decode([String: [String]].self, from: data)) ?? [:]
-    }
-
-    private static func modificationDate(_ url: URL) -> Date {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-    }
-}
-
-enum FileTailReader {
-    private struct Entry {
-        let fileIdentifier: String
-        let size: UInt64
-        let data: Data
-    }
-
-    private final class Cache: @unchecked Sendable {
-        let lock = NSLock()
-        var entries: [String: Entry] = [:]
-    }
-
-    private static let cache = Cache()
-
-    static func read(url: URL, maximumBytes: UInt64 = 96 * 1024) -> Data? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return nil
-        }
-        let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        let identifier = (attributes[.systemFileNumber] as? NSNumber)
-            .map { "\($0.uint64Value)" }
-            ?? url.path
-        let key = url.standardizedFileURL.path
-        let cached = cache.lock.withLock { cache.entries[key] }
-
-        if let cached,
-           cached.fileIdentifier == identifier,
-           cached.size == size {
-            return cached.data
-        }
-
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-
-        var data: Data
-        if let cached,
-           cached.fileIdentifier == identifier,
-           size > cached.size {
-            try? handle.seek(toOffset: cached.size)
-            data = cached.data
-            data.append((try? handle.readToEnd()) ?? Data())
-        } else {
-            let offset = size > maximumBytes ? size - maximumBytes : 0
-            try? handle.seek(toOffset: offset)
-            data = (try? handle.readToEnd()) ?? Data()
-            if offset > 0, let newline = data.firstIndex(of: 0x0A) {
-                data.removeSubrange(data.startIndex ... newline)
-            }
-        }
-
-        if data.count > Int(maximumBytes) {
-            let lower = data.count - Int(maximumBytes)
-            data.removeSubrange(data.startIndex ..< data.index(data.startIndex, offsetBy: lower))
-            if let newline = data.firstIndex(of: 0x0A) {
-                data.removeSubrange(data.startIndex ... newline)
-            }
-        }
-        cache.lock.withLock {
-            cache.entries[key] = Entry(
-                fileIdentifier: identifier,
-                size: size,
-                data: data)
-        }
-        return data
+    private static func nonEmptyString(_ value: Any?) -> String? {
+        guard let value = value as? String, !value.isEmpty else { return nil }
+        return value
     }
 }
 

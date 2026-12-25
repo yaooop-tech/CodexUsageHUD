@@ -7,27 +7,28 @@ Thanks for helping improve Codex Usage HUD. Bug reports, feature ideas, document
 - Check existing issues first.
 - Use the smallest reproducible example you can.
 - Do not include tokens, cookies, passwords, email addresses, prompts, private logs, or personal screenshots.
-- Include the app version, macOS version, provider, and whether the problem affects a release build or a source build.
+- Include the app version, macOS version, Mac chip, and whether the problem affects a release build or a source build.
 
 ## Local development
 
-The project is a Swift Package for macOS 14 or later.
+Use Swift 6 and macOS 14 or later. Select full Xcode to run the test suite.
 
 ```bash
 swift test
 ./script/build_and_run.sh --no-run
 ```
 
+If you use the standalone Command Line Tools, [build with the project script](docs/INSTALL.md#build-locally).
+
 Use fixed demonstration data only for documentation captures. Do not commit real account data or machine-specific configuration.
 
 ## Pull requests
 
-Please keep each pull request focused and explain the user-facing impact. A useful pull request normally includes:
+Please keep each pull request focused. Summarize how the change affects users.
 
-- a short summary of the behavior being changed;
-- tests for parsing, provider, or activity-state changes;
-- updated documentation or screenshots when the visible behavior changes;
-- confirmation that no credentials or personal data are included.
+- Add tests for changes to parsing, quota display, or activity tracking.
+- Update documentation or screenshots when the visible behavior changes.
+- Verify that the change contains no credentials or personal data.
 
 Before submitting, run `swift test` and review the complete diff with `git diff --check`.
 
