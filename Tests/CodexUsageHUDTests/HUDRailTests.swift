@@ -177,7 +177,7 @@ struct HUDRailTests {
         }
     }
 
-    @Test func marksStayInsideRingAndKeepCodexTerminalCutouts() {
+    @Test func marksStayInsideRingAndKeepCodexTerminalCutouts() throws {
         let box = CGRect(x: 6, y: 6, width: 18, height: 18)
         for provider in UsageProvider.allCases {
             let path = ProviderMark(provider: provider).path(in: box)
@@ -185,10 +185,33 @@ struct HUDRailTests {
             #expect(box.insetBy(dx: -0.1, dy: -0.1).contains(path.cgPath.boundingBoxOfPath))
         }
         let mark = ProviderMark(provider: .codex).path(in: CGRect(x: 0, y: 0, width: 24, height: 24))
-        #expect(mark.contains(CGPoint(x: 12, y: 12), eoFill: true))
-        #expect(!mark.contains(CGPoint(x: 9.6, y: 12.05), eoFill: true))
-        #expect(!mark.contains(CGPoint(x: 15, y: 15.78), eoFill: true))
-        #expect(!mark.contains(CGPoint(x: 1, y: 1), eoFill: true))
+        // Path.contains on macOS 15 can report a hit on the centerline of
+        // the rounded cutout. Sample the visible even-odd fill instead.
+        let scale = 8
+        let side = 24 * scale
+        let bitmap = try #require(CGContext(
+            data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        bitmap.translateBy(x: 0, y: CGFloat(side))
+        bitmap.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
+        bitmap.setFillColor(gray: 0, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+        bitmap.setFillColor(gray: 1, alpha: 1)
+        bitmap.addPath(mark.cgPath)
+        bitmap.fillPath(using: .evenOdd)
+        bitmap.flush()
+        let pixels = try #require(bitmap.data).assumingMemoryBound(to: UInt8.self)
+        func level(_ x: Double, _ y: Double) -> UInt8 {
+            let col = Int(x * Double(scale))
+            let row = Int(y * Double(scale))
+            return pixels[row * bitmap.bytesPerRow + col]
+        }
+        #expect(level(12, 12) == 255)
+        #expect(level(9.6, 12.05) == 0)
+        #expect(level(15, 15.78) == 0)
+        #expect(level(15, 14) == 255)
+        #expect(level(15, 17.5) == 255)
+        #expect(level(1, 1) == 0)
     }
 
     @Test func secondaryQuotaNeverDuplicatesActivityOrCredits() {
