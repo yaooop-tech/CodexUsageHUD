@@ -5,7 +5,18 @@ import Testing
 @testable import CodexUsageHUD
 
 @MainActor
+@Suite(.serialized)
 struct ActivityRenderingTests {
+    // AppKit commits its layer changes on a run-loop turn. Busy CI runners
+    // can resume a sleeping test before the queued animation work executes.
+    private func waitForLayers(_ ready: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(3))
+        while !ready() && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     private final class OcclusionWindow: NSWindow {
         var simulatedVisible = false
         override var occlusionState: NSWindow.OcclusionState {
@@ -168,7 +179,7 @@ struct ActivityRenderingTests {
         host.configure(state)
         let initial = try #require(ring.animation(forKey: "spin"))
         #expect(initial.preferredFrameRateRange.maximum <= 30)
-        try await Task.sleep(for: .milliseconds(180))
+        try await waitForLayers { ring.animation(forKey: "spin.ramp") != nil }
         let sustained = try #require(ring.animation(forKey: "spin") as? CABasicAnimation)
         #expect(sustained.duration == 2 && sustained.duration > initial.duration)
         #expect(sustained.preferredFrameRateRange.maximum <= 24)
@@ -253,7 +264,9 @@ struct ActivityRenderingTests {
         host.layout()
         #expect(ring.animation(forKey: "finish.colors") === color)
         CATransaction.flush()
-        try await Task.sleep(for: .seconds(ActivityRing.closingDuration + 0.2))
+        try await waitForLayers {
+            (ring.animationKeys()?.isEmpty ?? true) && (arc.animationKeys()?.isEmpty ?? true)
+        }
         #expect(ring.animationKeys()?.isEmpty ?? true)
         #expect(arc.animationKeys()?.isEmpty ?? true)
         configure(.thinking)
